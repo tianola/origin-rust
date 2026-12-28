@@ -1,0 +1,197 @@
+# Origin (Rust)
+
+A reimplementation of **Origin** — the native Stremio client family
+(Stremio Origin / betterstremio Origin) — in Rust, targeting Windows 11
+first, developed and verified on Linux.
+
+> **Unofficial.** This project is not affiliated with Stremio, and it is
+> not an official Origin build. It ships empty: no account, no keys, no
+> bundled addons beyond the public Cinemeta catalog used by the proof.
+> Bring your own Stremio account and addons (account support is on the
+> roadmap below; the proof runs signed-out against public catalogs).
+
+Licence: **GPL-3.0-only** (see `LICENSE`), the same licence as the
+reference apps. Bundled fonts are under the SIL Open Font License 1.1
+(Inter, Noto Sans Arabic — see `assets/fonts/`).
+
+![Home screen](screenshots/home.png)
+
+Reference composition this proof matches (betterstremio Origin, GPL-3.0,
+credited): `screenshots/reference-home.jpg`. Detail and player proofs:
+`screenshots/detail.png`, `screenshots/player.png`.
+
+## Status — proof, honestly
+
+What works today (verified, see "Verification" below):
+
+- Home screen matching the reference composition: near-black background,
+  top bar (profile avatar, search icon, centred tabs with the selected
+  tab in a grey pill), large rounded billboard inset with title logo
+  bottom-left, IMDb rating / year / runtime, white **Play** pill and
+  glass **More info** pill, then *Continue Watching* and wide rounded
+  cards, with more rows below (Popular Movies, Popular Shows, Top Rated
+  Movies).
+- **Live data** from the public Cinemeta addon
+  (`https://v3-cinemeta.strem.io`): movie + series top catalogs and the
+  IMDb-rating catalog. Billboard = first popular movie with artwork.
+  Posters/backdrops/logos are downloaded, decoded, downscaled and cached
+  on disk.
+- Keyboard (arrows + Enter + Esc), mouse hover/click, wheel scrolling
+  between rows, per-row horizontal scrolling, eased focus expansion with
+  a white focus ring, frame-time measurement printed on exit.
+- Detail view: backdrop, logo, meta line with genres, country, overview,
+  cast, poster card, green Play pill and glass action circles.
+- **Liquid glass material** (Apple/tvOS direction, 27/12/2026): every
+  glass surface — tab pill, search button, Play/More info pills, detail
+  action circles, player title chip + control panel + pause button,
+  focused-card frame — samples a real blurred copy of the artwork
+  behind it (quarter-resolution separable gaussian, never full-res),
+  with edge refraction, saturation/brightness lift through the glass,
+  a specular top rim, soft inner bottom shadow and a diagonal sheen.
+  Motion is spring-based throughout: sliding tab pill, focus expansion,
+  button hover/press, scrolling.
+- Playback through **libmpv** (render API, video under the UI chrome):
+  progress bar with click-to-seek, Space play/pause, ←/→ seek 10 s,
+  F11 fullscreen, Esc back. The proof plays a public test stream
+  (Big Buck Bunny sample MP4) regardless of the title chosen.
+- Addon protocol module (manifest / catalog / meta / stream parsing,
+  tolerant of real-world addon quirks) with unit tests.
+- `--screenshot <path.png> [--screen home|detail|player]` renders under
+  Xvfb (or a real display), saves a 1920×1080 PNG via `glReadPixels`
+  and exits — used for the images in `screenshots/`.
+- Windows x64 cross-build from Linux (`x86_64-pc-windows-gnu`,
+  llvm-mingw clang as the mingw linker) producing
+  `dist-windows/origin-rust.exe` +
+  `libmpv-2.dll`.
+
+What does **not** work yet (roadmap, in order):
+
+1. Stremio account sign-in, profiles, library / Continue Watching sync
+   (the *Continue Watching* row currently shows popular series as
+   stand-in content — there is no account yet).
+2. Addon management + real stream selection (the protocol types and URL
+   builders exist and are tested; fetching streams and a stream picker
+   UI are next), subtitles, audio/subtitle track selection.
+3. Search, Discover/Catalogue browsing, My List, Anime tab content
+   (tabs render and Shows/Movies scroll to their rows; the rest are
+   placeholders).
+4. Torrent engine (libtorrent-based, separate DLL like the C apps),
+   downloads, Trakt/TMDB with the user's own keys, casting.
+5. Settings, i18n (text shaping already handles Greek and Arabic RTL
+   via cosmic-text + bundled fonts), gamepad/remote, PiP.
+6. Packaging: installer, icon/version metadata, code signing,
+   HDR output (tone-mapped SDR via mpv is the realistic first step).
+
+## Architecture
+
+The C apps are SDL2 + OpenGL with a custom UI in a 1920×1080 layout
+space. This port mirrors that instead of embedding a web view:
+
+| Module | Role |
+|---|---|
+| `src/main.rs` | winit event loop, glutin GL context, screenshot mode, frame stats |
+| `src/app.rs` | screens (Home/Detail/Player), focus model, input, layout |
+| `src/ui.rs` | glow OpenGL renderer: one shader, SDF rounded rects (fill/border/shadow), liquid-glass backdrop blur (blit downsample + separable gaussian at quarter res), cover-fit textures, gradients, glyph atlas, spring integrator |
+| `src/text.rs` | cosmic-text shaping (harfrust) + swash rasterisation; bundled Inter + Noto Sans Arabic, no system fonts |
+| `src/addon.rs` | Stremio addon protocol types + URL builders + tests |
+| `src/net.rs` | reqwest (blocking, rustls) fetching; image download/decode/downscale + disk cache |
+| `src/player.rs` | hand-written libmpv FFI via `libloading`; render API into the default framebuffer under the UI |
+
+### Why this stack
+
+- **winit + glutin + glow, custom UI** — the reference look *is* a custom
+  TV UI (billboard, focus rings, glass pills, video under chrome). A
+  retained-mode toolkit would fight it. This also matches the C apps'
+  architecture, so behaviour (focus, animation, layout units) can be
+  ported 1:1, and the same code runs on Linux for verification.
+- **vs egui/wgpu** — egui is excellent for tools, but its widget model
+  and default look are wrong for a TV surface; every element here would
+  be custom-painted anyway, while wgpu adds a large dependency and a
+  shader translation layer for what is ultimately textured quads.
+  OpenGL 3.3 is available on every target GPU (incl. the RX 580 this is
+  developed for) and is what libmpv's render API speaks natively.
+- **vs Tauri/WebView2** — a web UI could mimic the look, but video
+  under a transparent UI, precise focus animation and 10-foot input are
+  all harder through a browser engine, and WebView2 adds a runtime
+  dependency and per-machine variance. The native route keeps one
+  binary + `libmpv-2.dll`.
+- **cosmic-text** — proper shaping/bidi (Greek, Arabic RTL) with font
+  fallback, the Rust counterpart of the C apps' FreeType+HarfBuzz+FriBidi.
+- **reqwest blocking + rustls** — addon traffic is simple HTTPS JSON;
+  blocking threads + channels keep the UI loop trivially correct, and
+  rustls avoids OpenSSL/Schannel variance between Linux and Windows.
+- **libmpv via `libloading`** — no build-time mpv dependency; the same
+  binary runs (with an explanatory player screen) where libmpv is
+  absent, and picks up `libmpv-2.dll` next to the exe on Windows.
+  `ORIGIN_MPV_LIB=/path/to/libmpv.so.2` overrides the search.
+
+## Build and run
+
+Prerequisites: Rust stable (rustup), and for playback a libmpv
+(Windows: the `libmpv-2.dll` from an mpv dev build next to the exe;
+Linux: your distro's `libmpv2` package or `ORIGIN_MPV_LIB`).
+
+```sh
+# Linux
+cargo run --release
+cargo test
+
+# Screenshot proof (headless)
+xvfb-run -s "-screen 0 1920x1080x24" \
+  ./target/release/origin-rust --screenshot screenshots/home.png
+./target/release/origin-rust --screenshot screenshots/detail.png --screen detail
+./target/release/origin-rust --screenshot screenshots/player.png --screen player
+```
+
+### Windows x64 cross-build (from Linux)
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+# llvm-mingw (https://github.com/mstorsjo/llvm-mingw) provides the
+# mingw-w64 linker/dlltool/C compiler; unpack it into ../toolchain/
+# (tools/build-windows.sh expects that layout) and run:
+./tools/build-windows.sh   # -> dist-windows/origin-rust.exe + libmpv-2.dll
+# zig cc was tried first and cannot do the final link: rustc passes
+# -nodefaultlibs, which stops zig generating mingw import libraries.
+```
+
+The exe is a console-subsystem binary for now (frame-time and mpv
+diagnostics print to the console); it is unsigned, so SmartScreen will
+warn on first run. Nothing is installed on the target machine — it is a
+portable folder.
+
+## Verification (27/12/2026)
+
+- Linux release build runs under Xvfb (Mesa llvmpipe, OpenGL 4.5 core):
+  `screenshots/home.png`, `screenshots/detail.png`,
+  `screenshots/player.png` (1920x1080, live Cinemeta data; billboard
+  was "Ray Gunn", IMDb 7.5, 2026) next to `screenshots/reference-home.jpg`
+  (betterstremio Origin reference, GPL). Player shot is a real decoded
+  Big Buck Bunny frame (Mux public HLS test stream, paused at 0:50/10:34)
+  under the glass chrome, via libmpv 0.42 render API.
+- `cargo test --release`: 6 addon-protocol tests pass.
+- Frame time, software GL on a throttled VM (not representative of a
+  real GPU): bench 1920x1080 = 2.6 fps, frame avg 387 ms with liquid
+  glass on (2.8 fps / 359 ms before glass); 1280x720 = 5.0 fps,
+  215 ms (5.4 fps / 193 ms before). The quarter-resolution backdrop
+  blur adds roughly 7-10% even on a software rasterizer; on an RX 580
+  the blur targets are 480x270 and the cost is negligible. CPU draw
+  submission was ~1.4 ms/frame at 1080p before image-decode contention.
+- Windows: `dist-windows/origin-rust.exe` (24 MB) cross-compiled with
+  llvm-mingw 20251216, verified `PE32+ executable (console) x86-64`;
+  imports are Windows system DLLs + UCRT api-ms only (libunwind linked
+  statically), `libmpv-2.dll` (118 MB, mpv 0.42) sits next to it and is
+  loaded at runtime. The exe has NOT been run on Windows yet (no Wine
+  in the build VM) — first run on the target PC is still pending.
+
+## Credits
+
+- Stremio Origin / betterstremio Origin (GPL-3.0) — the reference apps
+  this reimplementation follows in look and behaviour.
+- Cinemeta addon (Stremio) — public catalog data and artwork URLs.
+- mpv / libmpv (GPL), Inter and Noto Sans Arabic (OFL-1.1).
+- Big Buck Bunny © Blender Foundation, CC-BY — public test stream.
+
+> Note: font binaries (`assets/fonts/*.ttf`) and screenshot images are not
+> stored in this repository. Run `tools/fetch-fonts.sh` once before building;
+> screenshots can be regenerated with the `--screenshot` commands above.
