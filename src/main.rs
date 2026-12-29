@@ -27,7 +27,7 @@ use glutin::context::{
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::prelude::*;
 use glutin::surface::{Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-use glutin_winit::DisplayBuilder;
+use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::HasWindowHandle;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -39,8 +39,363 @@ use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 use app::{App, Key, Screen};
 use ui::Renderer;
 
+/// Append-only diagnostic log beside the exe (origin-rust.log), mirrored
+/// to stderr. The interactive launch hides its console, so this file is
+/// how a black-window report gets diagnosed after the fact.
+pub(crate) fn log_line(msg: &str) {
+    use std::io::Write;
+    eprintln!("[origin-rust] {msg}");
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("origin-rust.log"))
+            {
+                let _ = writeln!(f, "[origin-rust] {msg}");
+            }
+        }
+    }
+}
+
+/// Hide the empty console window on a normal (double-click) launch.
+/// --console, --screenshot and --bench keep it for diagnostics.
+#[cfg(windows)]
+fn hide_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
+    }
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            ShowWindow(hwnd, 0); // SW_HIDE
+        }
+    }
+}
+#[cfg(not(windows))]
+fn hide_console() {}
+
+/// Present the GL back buffer through GDI (StretchDIBits).
+///
+/// On the RX 580 test PC, WGL SwapBuffers returns success and the back
+/// buffer is pixel-perfect (verified by read_pixels capture), yet DWM
+/// shows a white/black client area — even a solid glClear never
+/// appears. GDI presentation of the same pixels is the reliable path
+/// on Windows; SwapBuffers still runs first for vsync pacing.
+#[cfg(windows)]
+fn gdi_present(window: &Window, renderer: &Renderer, buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    use glow::HasContext;
+    let size = window.inner_size();
+    let (w, h) = (size.width as i32, size.height as i32);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    buf.resize((w * h * 4) as usize, 0);
+    unsafe {
+        renderer.gl().read_pixels(
+            0,
+            0,
+            w,
+            h,
+            glow::BGRA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(buf)),
+        );
+    }
+    // GL rows are bottom-up; a negative biHeight makes StretchDIBits
+    // treat the buffer as top-down, so flip rows in place via a swap
+    // of symmetric rows using a scratch row.
+    let row = (w * 4) as usize;
+    scratch.resize(row, 0);
+    for y in 0..(h as usize) / 2 {
+        let top = y * row;
+        let bot = (h as usize - 1 - y) * row;
+        scratch.copy_from_slice(&buf[top..top + row]);
+        buf.copy_within(bot..bot + row, top);
+        buf[bot..bot + row].copy_from_slice(&scratch);
+    }
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_pels: i32,
+        y_pels: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn ReleaseDC(hwnd: *mut std::ffi::c_void, hdc: *mut std::ffi::c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn StretchDIBits(
+            hdc: *mut std::ffi::c_void,
+            x_dst: i32,
+            y_dst: i32,
+            w_dst: i32,
+            h_dst: i32,
+            x_src: i32,
+            y_src: i32,
+            w_src: i32,
+            h_src: i32,
+            bits: *const std::ffi::c_void,
+            info: *const BitmapInfoHeader,
+            usage: u32,
+            rop: u32,
+        ) -> i32;
+    }
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(raw_window_handle::RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut std::ffi::c_void,
+        _ => return,
+    };
+    let info = BitmapInfoHeader {
+        size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        width: w,
+        height: -h,
+        planes: 1,
+        bit_count: 32,
+        compression: 0, // BI_RGB
+        size_image: 0,
+        x_pels: 0,
+        y_pels: 0,
+        clr_used: 0,
+        clr_important: 0,
+    };
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            StretchDIBits(
+                hdc,
+                0,
+                0,
+                w,
+                h,
+                0,
+                0,
+                w,
+                h,
+                buf.as_ptr() as *const std::ffi::c_void,
+                &info,
+                0,          // DIB_RGB_COLORS
+                0x00CC0020, // SRCCOPY
+            );
+            ReleaseDC(hwnd, hdc);
+        }
+    }
+}
+#[cfg(not(windows))]
+fn gdi_present(_window: &Window, _renderer: &Renderer, _buf: &mut Vec<u8>, _scratch: &mut Vec<u8>) {}
+
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PresentMode {
+    /// ANGLE EGL -> D3D11/DXGI swapchain (reference route).
+    Angle,
+    /// WGL SwapBuffers (broken on RX 580 driver, kept for diagnosis).
+    Swap,
+    /// Async PBO readback ring + GDI (fallback).
+    Pbo,
+    /// Synchronous readback + GDI (28/12 fix, last resort).
+    Gdi,
+}
+
+fn present_mode() -> PresentMode {
+    if let Ok(v) = std::env::var("ORIGIN_PRESENT") {
+        return match v.to_ascii_lowercase().as_str() {
+            "angle" | "egl" => PresentMode::Angle,
+            "swap" | "wgl" => PresentMode::Swap,
+            "gdi" => PresentMode::Gdi,
+            _ => PresentMode::Pbo,
+        };
+    }
+    #[cfg(windows)]
+    {
+        // PBO default: measured 58.8 fps on the RX 580 and presents
+        // correctly. ANGLE (ORIGIN_PRESENT=angle) drew perfectly but
+        // presented white on that PC 29/12/2026; it becomes default
+        // only after a proven on-screen run.
+        PresentMode::Pbo
+    }
+    #[cfg(not(windows))]
+    {
+        PresentMode::Swap
+    }
+}
+
+/// Double-buffered async PBO readback presenter: frame N is read into
+/// a PBO while frame N-1 (already in CPU-visible memory) goes to GDI.
+/// No glFinish, no CPU row flip (bottom-up DIB == GL row order).
+#[cfg(windows)]
+#[derive(Default)]
+struct PboPresenter {
+    pbos: [Option<glow::Buffer>; 2],
+    idx: usize,
+    size: (i32, i32),
+    primed: bool,
+}
+
+#[cfg(windows)]
+impl PboPresenter {
+    fn present(&mut self, window: &Window, renderer: &Renderer, buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+        use glow::HasContext;
+        let size = window.inner_size();
+        let (w, h) = (size.width as i32, size.height as i32);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let gl = renderer.gl();
+        unsafe {
+            if self.size != (w, h) {
+                for pbo in self.pbos.iter_mut() {
+                    if let Some(b) = pbo.take() {
+                        gl.delete_buffer(b);
+                    }
+                    let b = match gl.create_buffer() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            gdi_present(window, renderer, buf, scratch);
+                            return;
+                        }
+                    };
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(b));
+                    gl.buffer_data_size(
+                        glow::PIXEL_PACK_BUFFER,
+                        w * h * 4,
+                        glow::STREAM_READ,
+                    );
+                    *pbo = Some(b);
+                }
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                self.size = (w, h);
+                self.primed = false;
+                self.idx = 0;
+            }
+            // queue async read of current frame
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.pbos[self.idx]);
+            gl.read_pixels(
+                0,
+                0,
+                w,
+                h,
+                glow::BGRA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::BufferOffset(0),
+            );
+            let prev = 1 - self.idx;
+            if self.primed {
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, self.pbos[prev]);
+                let ptr = gl.map_buffer_range(
+                    glow::PIXEL_PACK_BUFFER,
+                    0,
+                    (w * h * 4) as i32,
+                    glow::MAP_READ_BIT,
+                );
+                if !ptr.is_null() {
+                    gdi_blit(window, ptr as *const u8, w, h);
+                    gl.unmap_buffer(glow::PIXEL_PACK_BUFFER);
+                }
+            } else {
+                self.primed = true;
+            }
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            self.idx = prev;
+        }
+    }
+}
+
+/// SetDIBitsToDevice of a bottom-up BGRA buffer (GL row order).
+#[cfg(windows)]
+fn gdi_blit(window: &Window, bits: *const u8, w: i32, h: i32) {
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_pels: i32,
+        y_pels: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn ReleaseDC(hwnd: *mut std::ffi::c_void, hdc: *mut std::ffi::c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn SetDIBitsToDevice(
+            hdc: *mut std::ffi::c_void,
+            x: i32,
+            y: i32,
+            w: u32,
+            h: u32,
+            x_src: i32,
+            y_src: i32,
+            start_scan: u32,
+            scan_lines: u32,
+            bits: *const std::ffi::c_void,
+            info: *const BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
+    }
+    let hwnd = match window.window_handle().map(|h| h.as_raw()) {
+        Ok(raw_window_handle::RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut std::ffi::c_void,
+        _ => return,
+    };
+    let info = BitmapInfoHeader {
+        size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        width: w,
+        height: h, // positive = bottom-up, matches GL
+        planes: 1,
+        bit_count: 32,
+        compression: 0,
+        size_image: 0,
+        x_pels: 0,
+        y_pels: 0,
+        clr_used: 0,
+        clr_important: 0,
+    };
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            SetDIBitsToDevice(
+                hdc,
+                0,
+                0,
+                w as u32,
+                h as u32,
+                0,
+                0,
+                0,
+                h as u32,
+                bits as *const std::ffi::c_void,
+                &info,
+                0,
+            );
+            ReleaseDC(hwnd, hdc);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Args {
+    console: bool,
     screenshot: Option<String>,
     bench_secs: Option<u64>,
     screen: Screen,
@@ -50,6 +405,7 @@ struct Args {
 
 fn parse_args() -> Args {
     let mut args = Args {
+        console: false,
         screenshot: None,
         bench_secs: None,
         screen: Screen::Home,
@@ -72,6 +428,7 @@ fn parse_args() -> Args {
             "--screen" => match it.next().as_deref() {
                 Some("detail") => args.screen = Screen::Detail,
                 Some("player") => args.screen = Screen::Player,
+                Some("search") => args.screen = Screen::Search,
                 _ => args.screen = Screen::Home,
             },
             "--size" => {
@@ -82,6 +439,7 @@ fn parse_args() -> Args {
                     }
                 }
             }
+            "--console" => args.console = true,
             "--help" | "-h" => {
                 println!(
                     "origin-rust [--screenshot <path.png>] [--screen home|detail|player] [--size WxH]"
@@ -96,6 +454,8 @@ fn parse_args() -> Args {
 
 struct GlState {
     window: Window,
+    // WGL bootstrap window must outlive the display/context it created.
+    _bootstrap: Option<Window>,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     config: Config,
@@ -118,6 +478,12 @@ struct Runner {
     shot_frames: u32,
     mouse_px: (f64, f64),
     fullscreen: bool,
+    frames_drawn: u64,
+    present_buf: Vec<u8>,
+    present_scratch: Vec<u8>,
+    present: PresentMode,
+    #[cfg(windows)]
+    pbo: PboPresenter,
 }
 
 extern "C" fn mpv_get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
@@ -161,25 +527,104 @@ impl Runner {
     }
 
     fn init_gl(&mut self, event_loop: &ActiveEventLoop) {
+        // Fit the window inside the monitor: the default 1600x900 is
+        // taller than e.g. a 1680x720 logical desktop, which left the
+        // window hanging off-screen.
+        if self.args.screenshot.is_none() {
+            if let Some(monitor) = event_loop.primary_monitor() {
+                let ms = monitor.size();
+                let max_w = (ms.width as f32 * 0.94) as u32;
+                let max_h = (ms.height as f32 * 0.88) as u32;
+                if self.args.width > max_w {
+                    self.args.width = max_w;
+                    self.args.height = self.args.width * 9 / 16;
+                }
+                if self.args.height > max_h {
+                    self.args.height = max_h;
+                    self.args.width = self.args.height * 16 / 9;
+                }
+                log_line(&format!(
+                    "monitor {}x{} scale={} -> window {}x{}",
+                    ms.width,
+                    ms.height,
+                    monitor.scale_factor(),
+                    self.args.width,
+                    self.args.height
+                ));
+            }
+        }
+        let interactive = self.args.screenshot.is_none() && self.args.bench_secs.is_none();
         let attrs = WindowAttributes::default()
             .with_title("Origin")
             .with_inner_size(PhysicalSize::new(self.args.width, self.args.height))
+            .with_min_inner_size(PhysicalSize::new(800, 450))
+            .with_maximized(interactive)
             .with_decorations(self.args.screenshot.is_none());
-        // Prefer 4x MSAA; fall back to a plain config (e.g. Xvfb/llvmpipe
-        // or older drivers that expose no multisample configs).
+        // No MSAA: the liquid-glass backdrop blits the window down to
+        // quarter resolution, and blitFramebuffer from a multisampled
+        // default framebuffer with mismatched rects is
+        // INVALID_OPERATION (observed 0x0502 every frame on RX 580,
+        // window presented white/black). The SDF shader does its own
+        // analytic AA on every edge, so MSAA bought nothing.
         let mut built = None;
-        for samples in [4u8, 0] {
+        for samples in [0u8] {
             let mut template = ConfigTemplateBuilder::new()
-                .with_alpha_size(0)
+                .with_single_buffering(false)
+                .with_alpha_size(if self.present == PresentMode::Angle { 8 } else { 0 })
                 .with_depth_size(0)
                 .with_stencil_size(0);
             if samples > 0 {
                 template = template.with_multisampling(samples);
             }
-            let display_builder =
-                DisplayBuilder::new().with_window_attributes(Some(attrs.clone()));
-            match display_builder.build(event_loop, template, |mut configs| {
-                configs.next().expect("no GL config")
+            // WGL bootstrap poisons the window it is given: display
+            // creation SetPixelFormat()s a dummy format on it, and a
+            // window's pixel format can only be set once, so the real
+            // config never applies (glutin ignores that error) and
+            // SwapBuffers presents white forever while the back buffer
+            // draws perfectly. Give the builder a throwaway hidden
+            // window, then create the real window fresh below.
+            #[cfg(windows)]
+            let builder_attrs = WindowAttributes::default()
+                .with_title("Origin GL bootstrap")
+                .with_inner_size(PhysicalSize::new(64, 64))
+                .with_visible(false);
+            #[cfg(not(windows))]
+            let builder_attrs = attrs.clone();
+            let mut display_builder =
+                DisplayBuilder::new().with_window_attributes(Some(builder_attrs));
+            if self.present == PresentMode::Angle {
+                display_builder = display_builder.with_preference(ApiPreference::PreferEgl);
+            }
+            match display_builder.build(event_loop, template, |configs| {
+                // Pick a plain hardware RGB8 window config. Taking the
+                // first config blindly can land on an alpha/sRGB/float
+                // pixel format whose back buffer draws fine (read_pixels
+                // perfect) but presents white under DWM on some drivers.
+                let configs: Vec<_> = configs.collect();
+                log_line(&format!("GL configs offered: {}", configs.len()));
+                for (i, c) in configs.iter().take(3).enumerate() {
+                    log_line(&format!(
+                        "config[{i}] alpha={} srgb={} float={} samples={} hw={} transparency={:?}",
+                        c.alpha_size(),
+                        c.srgb_capable(),
+                        c.float_pixels(),
+                        c.num_samples(),
+                        c.hardware_accelerated(),
+                        c.supports_transparency()
+                    ));
+                }
+                configs
+                    .iter()
+                    .find(|c| {
+                        c.hardware_accelerated()
+                            && (self.present == PresentMode::Angle || c.alpha_size() == 0)
+                            && !c.srgb_capable()
+                            && !c.float_pixels()
+                            && c.num_samples() == 0
+                    })
+                    .or_else(|| configs.iter().find(|c| c.hardware_accelerated()))
+                    .unwrap_or_else(|| configs.first().expect("no GL config"))
+                    .clone()
             }) {
                 Ok(pair) => {
                     built = Some(pair);
@@ -188,14 +633,27 @@ impl Runner {
                 Err(e) => eprintln!("[origin-rust] GL config samples={samples} failed: {e}"),
             }
         }
-        let (window, config) = built.expect("display builder");
-        let window = window.expect("window");
+        let (bootstrap_window, config) = built.expect("display builder");
+        #[cfg(windows)]
+        let (window, bootstrap) = {
+            let window = glutin_winit::finalize_window(event_loop, attrs, &config)
+                .expect("finalize window");
+            (window, bootstrap_window)
+        };
+        #[cfg(not(windows))]
+        let (window, bootstrap) = (bootstrap_window.expect("window"), None);
         let display = Box::new(config.display());
         let raw_handle = window.window_handle().expect("window handle").as_raw();
 
-        let context_attrs = ContextAttributesBuilder::new()
-            .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-            .build(Some(raw_handle));
+        let context_attrs = if self.present == PresentMode::Angle {
+            ContextAttributesBuilder::new()
+                .with_context_api(ContextApi::Gles(Some(Version::new(3, 0))))
+                .build(Some(raw_handle))
+        } else {
+            ContextAttributesBuilder::new()
+                .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
+                .build(Some(raw_handle))
+        };
         let not_current = unsafe {
             display
                 .create_context(&config, &context_attrs)
@@ -206,6 +664,20 @@ impl Runner {
                 .expect("GL context")
         };
         let size = window.inner_size();
+        log_line(&format!(
+            "window inner={}x{} scale={} config_samples={}",
+            size.width,
+            size.height,
+            window.scale_factor(),
+            config.num_samples()
+        ));
+        log_line(&format!(
+            "chosen config alpha={} srgb={} float={} hw={}",
+            config.alpha_size(),
+            config.srgb_capable(),
+            config.float_pixels(),
+            config.hardware_accelerated()
+        ));
         let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
             raw_handle,
             NonZeroU32::new(size.width.max(1)).unwrap(),
@@ -216,11 +688,16 @@ impl Runner {
                 .create_window_surface(&config, &surface_attrs)
                 .expect("GL surface")
         };
+        log_line(&format!(
+            "surface single_buffered={} size={:?}x{:?}",
+            surface.is_single_buffered(),
+            surface.width(),
+            surface.height()
+        ));
         let context = not_current.make_current(&surface).expect("make current");
-        let _ = surface.set_swap_interval(
-            &context,
-            SwapInterval::Wait(NonZeroU32::new(1).unwrap()),
-        );
+        // Wait(1) blocked two 60Hz periods on the RX 580 (30fps in
+        // both ANGLE and WGL swap modes); pace manually instead.
+        let _ = surface.set_swap_interval(&context, SwapInterval::DontWait);
 
         let glow_ctx = unsafe {
             glow::Context::from_loader_function(|name| {
@@ -229,17 +706,30 @@ impl Runner {
             })
         };
         let renderer = Renderer::new(glow_ctx).expect("renderer");
+        unsafe {
+            use glow::HasContext;
+            let gl = renderer.gl();
+            log_line(&format!(
+                "GL vendor={:?} renderer={:?} version={:?}",
+                gl.get_parameter_string(glow::VENDOR),
+                gl.get_parameter_string(glow::RENDERER),
+                gl.get_parameter_string(glow::VERSION)
+            ));
+        }
 
         let (tx, rx) = mpsc::channel::<net::NetEvent>();
         let display_ptr = &*display as *const glutin::display::Display as *mut c_void;
         let app = App::new(tx, mpv_get_proc, display_ptr);
 
+        window.set_visible(true);
+        window.focus_window();
         self.display = Some(display);
         self.renderer = Some(renderer);
         self.app = Some(app);
         self.net_rx = Some(rx);
         self.gl = Some(GlState {
             window,
+            _bootstrap: bootstrap,
             surface,
             context,
             config,
@@ -261,7 +751,13 @@ impl Runner {
                 match self.args.screen {
                     Screen::Home => self.shot_stage = 2,
                     Screen::Detail => {
-                        if let Some(m) = app.billboard.clone() {
+                        // series detail so the episode list is in frame
+                        let series = app
+                            .rows
+                            .get(2)
+                            .and_then(|r| r.metas.first().cloned())
+                            .or_else(|| app.billboard.clone());
+                        if let Some(m) = series {
                             self.app.as_mut().unwrap().open_detail(m);
                         }
                         self.shot_stage = 2;
@@ -271,6 +767,15 @@ impl Runner {
                             self.app.as_mut().unwrap().start_player(&m);
                         }
                         self.shot_stage = 1;
+                    }
+                    Screen::Search => {
+                        let app = self.app.as_mut().unwrap();
+                        app.screen = Screen::Search;
+                        for c in "matrix".chars() {
+                            app.on_key(Key::Char(c));
+                        }
+                        app.submit_search();
+                        self.shot_stage = 2;
                     }
                 }
                 false
@@ -318,6 +823,7 @@ impl Runner {
                     Screen::Home => 6,
                     Screen::Detail => 3,
                     Screen::Player => 0,
+                    Screen::Search => 12,
                 };
                 if app.images_ready >= need || elapsed > Duration::from_secs(25) {
                     self.shot_frames += 1;
@@ -396,6 +902,7 @@ impl ApplicationHandler for Runner {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                log_line(&format!("resized {}x{}", size.width, size.height));
                 if let Some(gl) = &self.gl {
                     if size.width > 0 && size.height > 0 {
                         gl.surface.resize(
@@ -453,9 +960,12 @@ impl ApplicationHandler for Runner {
                 }
                 WinitKey::Named(NamedKey::Escape) => {
                     if let Some(app) = &mut self.app {
-                        if app.screen != Screen::Home {
-                            app.on_key(Key::Escape);
-                        }
+                        app.on_key(Key::Escape);
+                    }
+                }
+                WinitKey::Named(NamedKey::Backspace) => {
+                    if let Some(app) = &mut self.app {
+                        app.on_key(Key::Backspace);
                     }
                 }
                 _ => {
@@ -466,7 +976,16 @@ impl ApplicationHandler for Runner {
                         WinitKey::Named(NamedKey::ArrowDown) => Some(Key::Down),
                         WinitKey::Named(NamedKey::Enter) => Some(Key::Enter),
                         WinitKey::Named(NamedKey::Space) => Some(Key::Space),
-                        WinitKey::Character(s) if s.as_str() == " " => Some(Key::Space),
+                        WinitKey::Character(s) if s.as_str() == " " => {
+                            // space types in search, pauses in player
+                            match self.app.as_ref().map(|a| a.screen) {
+                                Some(Screen::Search) => Some(Key::Char(' ')),
+                                _ => Some(Key::Space),
+                            }
+                        }
+                        WinitKey::Character(s) => {
+                            s.chars().next().map(Key::Char)
+                        }
                         _ => None,
                     };
                     if let (Some(key), Some(app)) = (key, &mut self.app) {
@@ -475,6 +994,30 @@ impl ApplicationHandler for Runner {
                 }
             },
             WindowEvent::RedrawRequested => {
+                if let Some(gl) = &self.gl {
+                    if self.frames_drawn == 0 {
+                        log_line(&format!("context is_current={}", gl.context.is_current()));
+                    }
+                    let _ = gl.context.make_current(&gl.surface);
+                }
+                // Diagnostic: ORIGIN_CLEAR_TEST=1 presents a solid
+                // magenta frame, isolating presentation from drawing.
+                if std::env::var_os("ORIGIN_CLEAR_TEST").is_some() {
+                    if let (Some(gl), Some(r)) = (&self.gl, &self.renderer) {
+                        unsafe {
+                            use glow::HasContext;
+                            let ws = gl.window.inner_size();
+                            r.gl().bind_framebuffer(glow::FRAMEBUFFER, None);
+                            r.gl().viewport(0, 0, ws.width as i32, ws.height as i32);
+                            r.gl().clear_color(1.0, 0.0, 1.0, 1.0);
+                            r.gl().clear(glow::COLOR_BUFFER_BIT);
+                            r.gl().finish();
+                        }
+                        let _ = gl.surface.swap_buffers(&gl.context);
+                        gl.window.request_redraw();
+                    }
+                    return;
+                }
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
                 self.frame_times_ms
@@ -487,6 +1030,10 @@ impl ApplicationHandler for Runner {
                 };
                 let viewport = self.viewport();
                 if let (Some(app), Some(renderer)) = (&mut self.app, &mut self.renderer) {
+                    if let Some(gl) = &self.gl {
+                        let ws = gl.window.inner_size();
+                        renderer.window_size = (ws.width as i32, ws.height as i32);
+                    }
                     for ev in events {
                         app.on_net_event(ev, renderer);
                     }
@@ -541,8 +1088,104 @@ impl ApplicationHandler for Runner {
                     return;
                 }
 
+                // Diagnostic: ORIGIN_CAPTURE_AFTER=N saves the back
+                // buffer at frame N (proves draw vs presentation).
+                if let Ok(n) = std::env::var("ORIGIN_CAPTURE_AFTER") {
+                    if n.parse::<u64>().ok() == Some(self.frames_drawn + 1) {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let path = exe.with_file_name("origin-capture.png");
+                            self.capture(&path.to_string_lossy());
+                            log_line(&format!("captured back buffer to {path:?}"));
+                        }
+                    }
+                }
+                self.frames_drawn += 1;
                 if let Some(gl) = &self.gl {
-                    let _ = gl.surface.swap_buffers(&gl.context);
+                    // Keep the GL surface exactly the window's client
+                    // size (DPI/resize races left it stale on Windows).
+                    let ws = gl.window.inner_size();
+                    if ws.width > 0 && ws.height > 0 {
+                        gl.surface.resize(
+                            &gl.context,
+                            NonZeroU32::new(ws.width).unwrap(),
+                            NonZeroU32::new(ws.height).unwrap(),
+                        );
+                    }
+                    #[cfg(windows)]
+                    let swap = {
+                        match self.present {
+                            PresentMode::Angle | PresentMode::Swap => {
+                                let r = gl.surface.swap_buffers(&gl.context);
+                                if self.args.screenshot.is_none() {
+                                    let spent = now.elapsed();
+                                    if spent < Duration::from_micros(16_600) {
+                                        std::thread::sleep(
+                                            Duration::from_micros(16_600) - spent,
+                                        );
+                                    }
+                                }
+                                r
+                            }
+                            PresentMode::Pbo => {
+                                if let Some(r) = &self.renderer {
+                                    let buf = &mut self.present_buf;
+                                    let scratch = &mut self.present_scratch;
+                                    self.pbo.present(&gl.window, r, buf, scratch);
+                                }
+                                if self.args.screenshot.is_none() {
+                                    let spent = now.elapsed();
+                                    if spent < Duration::from_micros(16_600) {
+                                        std::thread::sleep(
+                                            Duration::from_micros(16_600) - spent,
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            }
+                            PresentMode::Gdi => {
+                                if let Some(r) = &self.renderer {
+                                    unsafe {
+                                        use glow::HasContext;
+                                        r.gl().finish();
+                                    }
+                                    let buf = &mut self.present_buf;
+                                    let scratch = &mut self.present_scratch;
+                                    gdi_present(&gl.window, r, buf, scratch);
+                                }
+                                if self.args.screenshot.is_none() {
+                                    let spent = now.elapsed();
+                                    if spent < Duration::from_micros(16_600) {
+                                        std::thread::sleep(
+                                            Duration::from_micros(16_600) - spent,
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            }
+                        }
+                    };
+                    #[cfg(not(windows))]
+                    let swap = gl.surface.swap_buffers(&gl.context);
+                    if matches!(self.frames_drawn, 1 | 2 | 5 | 60 | 240) {
+                        let gl_err = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| unsafe {
+                                use glow::HasContext;
+                                r.gl().get_error()
+                            })
+                            .unwrap_or(0);
+                        log_line(&format!(
+                            "frame {} viewport={:?} swap_ok={} gl_error=0x{:04x}",
+                            self.frames_drawn,
+                            self.viewport(),
+                            swap.is_ok(),
+                            gl_err
+                        ));
+                        if let Err(e) = &swap {
+                            log_line(&format!("swap_buffers error: {e}"));
+                        }
+                    }
                     gl.window.request_redraw();
                 }
             }
@@ -558,7 +1201,18 @@ impl ApplicationHandler for Runner {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        log_line(&format!("PANIC: {info}"));
+    }));
     let args = parse_args();
+    log_line(&format!(
+        "start version={} present={:?} args={args:?}",
+        env!("CARGO_PKG_VERSION"),
+        present_mode()
+    ));
+    if !args.console && args.screenshot.is_none() && args.bench_secs.is_none() {
+        hide_console();
+    }
     let event_loop = EventLoop::new().expect("event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut runner = Runner {
@@ -578,6 +1232,12 @@ fn main() {
         shot_frames: 0,
         mouse_px: (-1000.0, -1000.0),
         fullscreen: false,
+        frames_drawn: 0,
+        present_buf: Vec::new(),
+        present_scratch: Vec::new(),
+        present: present_mode(),
+        #[cfg(windows)]
+        pbo: PboPresenter::default(),
     };
     event_loop.run_app(&mut runner).expect("run app");
     drop(runner.app.take());

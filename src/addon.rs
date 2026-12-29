@@ -248,7 +248,8 @@ pub fn format_runtime(mins: u32) -> String {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Video {
     pub id: String,
-    #[serde(default)]
+    // Cinemeta calls it "name", other addons "title".
+    #[serde(default, alias = "name")]
     pub title: String,
     #[serde(default)]
     pub season: Option<i64>,
@@ -303,6 +304,8 @@ pub struct Stream {
     pub info_hash: Option<String>,
     #[serde(default, rename = "fileIdx")]
     pub file_idx: Option<i64>,
+    #[serde(default, rename = "externalUrl")]
+    pub external_url: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]

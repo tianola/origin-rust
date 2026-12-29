@@ -55,6 +55,8 @@ type FnGetProperty =
 type FnSetPropertyString =
     unsafe extern "C" fn(*mut mpv_handle, *const c_char, *const c_char) -> c_int;
 type FnErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnGetPropertyString = unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> *mut c_char;
+type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnTerminateDestroy = unsafe extern "C" fn(*mut mpv_handle);
 type FnRenderContextCreate =
     unsafe extern "C" fn(*mut *mut mpv_render_context, *mut mpv_handle, *mut MpvRenderParam) -> c_int;
@@ -70,6 +72,8 @@ struct Fns {
     get_property: FnGetProperty,
     set_property_string: FnSetPropertyString,
     error_string: FnErrorString,
+    get_property_string: FnGetPropertyString,
+    free: FnFree,
     terminate_destroy: FnTerminateDestroy,
     render_context_create: FnRenderContextCreate,
     render_context_render: FnRenderContextRender,
@@ -155,6 +159,8 @@ impl Player {
             get_property: sym!("mpv_get_property", FnGetProperty),
             set_property_string: sym!("mpv_set_property_string", FnSetPropertyString),
             error_string: sym!("mpv_error_string", FnErrorString),
+            get_property_string: sym!("mpv_get_property_string", FnGetPropertyString),
+            free: sym!("mpv_free", FnFree),
             terminate_destroy: sym!("mpv_terminate_destroy", FnTerminateDestroy),
             render_context_create: sym!("mpv_render_context_create", FnRenderContextCreate),
             render_context_render: sym!("mpv_render_context_render", FnRenderContextRender),
@@ -304,6 +310,92 @@ impl Player {
     pub fn buffering(&self) -> bool {
         self.get_flag("paused-for-cache").unwrap_or(false)
     }
+    fn get_string(&self, name: &str) -> Option<String> {
+        let k = CString::new(name).ok()?;
+        unsafe {
+            let p = (self.fns.get_property_string)(self.handle, k.as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            let v = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+            (self.fns.free)(p as *mut c_void);
+            Some(v)
+        }
+    }
+
+    fn set_string(&self, name: &str, value: &str) {
+        if let (Ok(k), Ok(v)) = (CString::new(name), CString::new(value)) {
+            unsafe {
+                (self.fns.set_property_string)(self.handle, k.as_ptr(), v.as_ptr());
+            }
+        }
+    }
+
+    /// Audio/subtitle tracks mpv currently sees.
+    pub fn tracks(&self) -> Vec<Track> {
+        let count: usize = self
+            .get_string("track-list/count")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..count {
+            let kind = self
+                .get_string(&format!("track-list/{i}/type"))
+                .unwrap_or_default();
+            if kind != "audio" && kind != "sub" {
+                continue;
+            }
+            out.push(Track {
+                id: self
+                    .get_string(&format!("track-list/{i}/id"))
+                    .unwrap_or_default(),
+                kind,
+                lang: self.get_string(&format!("track-list/{i}/lang")),
+                title: self.get_string(&format!("track-list/{i}/title")),
+                selected: self
+                    .get_string(&format!("track-list/{i}/selected"))
+                    .map(|v| v == "yes")
+                    .unwrap_or(false),
+            });
+        }
+        out
+    }
+
+    /// Cycle audio ("aid") or subtitle ("sid", incl. off) selection.
+    /// Returns a human label for the toast.
+    pub fn cycle_track(&self, kind: &str) -> String {
+        let prop = if kind == "audio" { "aid" } else { "sid" };
+        let tracks: Vec<Track> = self
+            .tracks()
+            .into_iter()
+            .filter(|t| t.kind == kind)
+            .collect();
+        if tracks.is_empty() {
+            return format!("No {} tracks", if kind == "audio" { "audio" } else { "subtitle" });
+        }
+        let cur = tracks.iter().position(|t| t.selected);
+        // subtitles cycle through off as an extra stop
+        let next = match cur {
+            Some(i) if i + 1 < tracks.len() => Some(i + 1),
+            Some(_) if kind == "sub" => None,
+            _ => Some(0),
+        };
+        match next {
+            Some(i) => {
+                self.set_string(prop, &tracks[i].id);
+                format!(
+                    "{}: {}",
+                    if kind == "audio" { "Audio" } else { "Subtitles" },
+                    tracks[i].label()
+                )
+            }
+            None => {
+                self.set_string(prop, "no");
+                "Subtitles: off".into()
+            }
+        }
+    }
+
     pub fn idle(&self) -> bool {
         self.get_flag("idle-active").unwrap_or(false)
     }
@@ -372,5 +464,25 @@ pub fn format_time(seconds: f64) -> String {
         format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Track {
+    pub id: String,
+    pub kind: String,
+    pub lang: Option<String>,
+    pub title: Option<String>,
+    pub selected: bool,
+}
+
+impl Track {
+    pub fn label(&self) -> String {
+        match (&self.title, &self.lang) {
+            (Some(t), Some(l)) if !t.is_empty() => format!("{t} ({l})"),
+            (Some(t), _) if !t.is_empty() => t.clone(),
+            (_, Some(l)) => l.clone(),
+            _ => format!("track {}", self.id),
+        }
     }
 }

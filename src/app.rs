@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 
-use crate::addon::Meta;
+use crate::addon::{Meta, Stream, Video};
 use crate::net::{self, NetEvent};
 use crate::player::Player;
 use crate::text::FontWeight;
@@ -31,6 +31,30 @@ pub enum Screen {
     Home,
     Detail,
     Player,
+    Search,
+}
+
+#[derive(Debug, Clone)]
+enum ChoiceAction {
+    Direct(String),
+    External(String),
+    Test,
+}
+
+#[derive(Debug, Clone)]
+struct StreamChoice {
+    label: String,
+    sub: String,
+    action: ChoiceAction,
+}
+
+struct Picker {
+    title: String,
+    meta: Meta,
+    choices: Vec<StreamChoice>,
+    pending: usize,
+    errors: Vec<String>,
+    focus: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -81,6 +105,7 @@ pub struct App {
     pub player: Option<Player>,
     pub player_error: Option<String>,
     player_title: String,
+    player_source: String,
     player_backdrop: Option<String>,
     chrome_idle: f32,
     pub viewport: (i32, i32, i32, i32),
@@ -88,6 +113,19 @@ pub struct App {
     get_proc_ctx: *mut std::ffi::c_void,
     pub status_line: String,
     cached_tab_rects: Vec<Rect>,
+    // search
+    search_query: String,
+    search_results: Vec<Meta>,
+    search_loading: bool,
+    search_error: Option<String>,
+    search_focus: usize,
+    search_submitted: String,
+    // detail full meta / episodes
+    detail_loading: bool,
+    episode_scroll: f32,
+    // stream picker + toast
+    picker: Option<Picker>,
+    toast: Option<(String, f32)>,
 }
 
 impl App {
@@ -147,6 +185,7 @@ impl App {
             player: None,
             player_error: None,
             player_title: String::new(),
+            player_source: String::new(),
             player_backdrop: None,
             chrome_idle: 0.0,
             viewport: (0, 0, 1920, 1080),
@@ -154,6 +193,16 @@ impl App {
             get_proc_ctx,
             status_line: String::new(),
             cached_tab_rects: Vec::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_loading: false,
+            search_error: None,
+            search_focus: 0,
+            search_submitted: String::new(),
+            detail_loading: false,
+            episode_scroll: 0.0,
+            picker: None,
+            toast: None,
         }
     }
 
@@ -187,6 +236,50 @@ impl App {
                     }
                 }
             }
+            NetEvent::Search { query, result } => {
+                if query == self.search_submitted {
+                    self.search_loading = false;
+                    match result {
+                        Ok(metas) => {
+                            self.search_results = metas;
+                            self.search_error = None;
+                            self.search_focus = 0;
+                        }
+                        Err(e) => self.search_error = Some(e),
+                    }
+                }
+            }
+            NetEvent::Meta { id, result } => {
+                self.detail_loading = false;
+                if let Ok(full) = result {
+                    if self.detail.as_ref().map(|d| &d.id) == Some(&id) {
+                        self.detail = Some(full);
+                    }
+                }
+            }
+            NetEvent::Streams { id, source, result } => {
+                if let Some(picker) = &mut self.picker {
+                    if picker.meta.id == id || picker.choices.is_empty() {
+                        picker.pending = picker.pending.saturating_sub(1);
+                        match result {
+                            Ok(streams) => {
+                                for st in streams {
+                                    if let Some(c) = choice_from(&source, &st) {
+                                        picker.choices.push(c);
+                                    }
+                                }
+                                // direct streams first
+                                picker.choices.sort_by_key(|c| match c.action {
+                                    ChoiceAction::Direct(_) => 0,
+                                    ChoiceAction::External(_) => 1,
+                                    ChoiceAction::Test => 2,
+                                });
+                            }
+                            Err(e) => picker.errors.push(format!("{source}: {e}")),
+                        }
+                    }
+                }
+            }
             NetEvent::Image { url, result } => match result {
                 Ok(img) => {
                     renderer.upload_image(&url, img.width, img.height, &img.rgba);
@@ -197,6 +290,10 @@ impl App {
                 }
             },
         }
+    }
+
+    pub fn all_catalogs_failed(&self) -> bool {
+        self.rows.iter().all(|r| r.loaded && r.error.is_some())
     }
 
     pub fn catalogs_loaded(&self) -> bool {
@@ -214,13 +311,116 @@ impl App {
     // ---- navigation ---------------------------------------------------
 
     pub fn open_detail(&mut self, meta: Meta) {
-        self.detail_return = self.screen;
+        if self.screen != Screen::Detail {
+            self.detail_return = self.screen;
+        }
+        self.episode_scroll = 0.0;
+        self.detail_loading = meta.videos.is_empty();
+        if self.detail_loading && !meta.type_.is_empty() {
+            net::fetch_meta(
+                self.client.clone(),
+                self.tx.clone(),
+                meta.type_.clone(),
+                meta.id.clone(),
+            );
+        }
         self.detail = Some(meta);
         self.screen = Screen::Detail;
     }
 
+    fn toast(&mut self, msg: String) {
+        self.toast = Some((msg, 2.6));
+    }
+
+    /// Open the stream picker for a movie or one episode: WatchHub
+    /// provider listings + optional user addon (ORIGIN_STREAM_ADDON)
+    /// direct streams + the labelled public test stream fallback.
+    pub fn open_picker(&mut self, meta: Meta, episode: Option<&Video>) {
+        let (id, title) = match episode {
+            Some(ep) => (
+                ep.id.clone(),
+                format!(
+                    "{} · S{}E{} {}",
+                    meta.name,
+                    ep.season.unwrap_or(0),
+                    ep.episode.unwrap_or(0),
+                    ep.title
+                ),
+            ),
+            None => (meta.id.clone(), meta.name.clone()),
+        };
+        let type_ = if meta.type_.is_empty() {
+            "movie".to_string()
+        } else {
+            meta.type_.clone()
+        };
+        let mut pending = 0;
+        net::fetch_streams(
+            self.client.clone(),
+            self.tx.clone(),
+            net::WATCHHUB.to_string(),
+            "WatchHub".into(),
+            type_.clone(),
+            id.clone(),
+        );
+        pending += 1;
+        if let Ok(base) = std::env::var("ORIGIN_STREAM_ADDON") {
+            if !base.trim().is_empty() {
+                net::fetch_streams(
+                    self.client.clone(),
+                    self.tx.clone(),
+                    base,
+                    "Your addon".into(),
+                    type_.clone(),
+                    id.clone(),
+                );
+                pending += 1;
+            }
+        }
+        self.picker = Some(Picker {
+            title,
+            meta,
+            choices: vec![StreamChoice {
+                label: "Test stream".into(),
+                sub: "Big Buck Bunny · public sample (not this title)".into(),
+                action: ChoiceAction::Test,
+            }],
+            pending,
+            errors: Vec::new(),
+            focus: 0,
+        });
+    }
+
+    fn activate_choice(&mut self, idx: usize) {
+        let Some(picker) = &self.picker else { return };
+        let Some(choice) = picker.choices.get(idx).cloned() else {
+            return;
+        };
+        let meta = picker.meta.clone();
+        let title = picker.title.clone();
+        match choice.action {
+            ChoiceAction::Direct(url) => {
+                self.picker = None;
+                self.start_player_url(&meta, title, &url, choice.label);
+            }
+            ChoiceAction::Test => {
+                self.picker = None;
+                self.start_player_url(&meta, title, TEST_STREAM, "Test stream".into());
+            }
+            ChoiceAction::External(url) => {
+                open_external(&url);
+                self.toast(format!("Opened {} in your browser", choice.label));
+            }
+        }
+    }
+
     pub fn start_player(&mut self, meta: &Meta) {
-        self.player_title = meta.name.clone();
+        self.start_player_url(meta, meta.name.clone(), TEST_STREAM, "Test stream".into());
+    }
+
+    pub fn start_player_url(&mut self, meta: &Meta, title: String, url: &str, source: String) {
+        self.player_title = title;
+        self.player_source = source;
         self.player_backdrop = meta.background.clone();
         self.screen = Screen::Player;
         self.chrome_idle = 0.0;
@@ -237,9 +437,7 @@ impl App {
             }
         }
         if let Some(p) = &self.player {
-            // Proof stream: a public test file. Real stream selection from
-            // addons is the next phase (see README roadmap).
-            if let Err(e) = p.load(TEST_STREAM) {
+            if let Err(e) = p.load(url) {
                 self.player_error = Some(format!("loadfile: {e}"));
             }
             p.set_paused(false);
@@ -265,20 +463,77 @@ impl App {
                 }
             }
             Screen::Home => {}
+            Screen::Search => self.screen = Screen::Home,
         }
     }
 
     pub fn on_key(&mut self, key: Key) {
         self.chrome_idle = 0.0;
+        if self.picker.is_some() {
+            match key {
+                Key::Escape => self.picker = None,
+                Key::Up => {
+                    if let Some(p) = &mut self.picker {
+                        p.focus = p.focus.saturating_sub(1);
+                    }
+                }
+                Key::Down => {
+                    if let Some(p) = &mut self.picker {
+                        let max = p.choices.len().saturating_sub(1);
+                        p.focus = (p.focus + 1).min(max);
+                    }
+                }
+                Key::Enter | Key::Space => {
+                    let idx = self.picker.as_ref().map(|p| p.focus).unwrap_or(0);
+                    self.activate_choice(idx);
+                }
+                _ => {}
+            }
+            return;
+        }
         match self.screen {
+            Screen::Search => match key {
+                Key::Escape => self.screen = Screen::Home,
+                Key::Backspace => {
+                    self.search_query.pop();
+                }
+                Key::Char(c) => {
+                    if self.search_query.chars().count() < 80 {
+                        self.search_query.push(c);
+                    }
+                }
+                Key::Enter => {
+                    if self.search_results.is_empty() {
+                        self.submit_search();
+                    } else if let Some(m) =
+                        self.search_results.get(self.search_focus).cloned()
+                    {
+                        self.open_detail(m);
+                    }
+                }
+                Key::Left => self.search_focus = self.search_focus.saturating_sub(1),
+                Key::Right => {
+                    let max = self.search_results.len().saturating_sub(1);
+                    self.search_focus = (self.search_focus + 1).min(max);
+                }
+                Key::Down => {
+                    let max = self.search_results.len().saturating_sub(1);
+                    self.search_focus = (self.search_focus + 4).min(max);
+                }
+                Key::Up => self.search_focus = self.search_focus.saturating_sub(4),
+                _ => {}
+            },
             Screen::Home => self.home_key(key),
             Screen::Detail => match key {
                 Key::Escape => self.back(),
                 Key::Enter | Key::Space => {
                     if let Some(m) = self.detail.clone() {
-                        self.start_player(&m);
+                        let ep = m.videos.first().cloned();
+                        self.open_picker(m, ep.as_ref());
                     }
                 }
+                Key::Down => self.episode_scroll += 72.0,
+                Key::Up => self.episode_scroll = (self.episode_scroll - 72.0).max(0.0),
                 _ => {}
             },
             Screen::Player => match key {
@@ -299,9 +554,44 @@ impl App {
                         p.seek_relative(10.0);
                     }
                 }
+                Key::Char('a') | Key::Char('A') => {
+                    if let Some(p) = &self.player {
+                        let msg = p.cycle_track("audio");
+                        self.toast(msg);
+                    }
+                }
+                Key::Char('s') | Key::Char('S') => {
+                    if let Some(p) = &self.player {
+                        let msg = p.cycle_track("sub");
+                        self.toast(msg);
+                    }
+                }
                 _ => {}
             },
         }
+    }
+
+    pub fn submit_search(&mut self) {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.search_submitted = q.clone();
+        self.search_loading = true;
+        self.search_error = None;
+        net::fetch_search(self.client.clone(), self.tx.clone(), q);
+    }
+
+    pub fn retry_home(&mut self) {
+        for row in &mut self.rows {
+            row.loaded = false;
+            row.error = None;
+        }
+        net::fetch_catalog(self.client.clone(), self.tx.clone(), "continue", net::CINEMETA, "series", "top");
+        net::fetch_catalog(self.client.clone(), self.tx.clone(), "movies", net::CINEMETA, "movie", "top");
+        net::fetch_catalog(self.client.clone(), self.tx.clone(), "shows", net::CINEMETA, "series", "top");
+        net::fetch_catalog(self.client.clone(), self.tx.clone(), "rated", net::CINEMETA, "movie", "imdbRating");
+        self.toast("Retrying…".into());
     }
 
     fn home_key(&mut self, key: Key) {
@@ -338,7 +628,7 @@ impl App {
             }
             (Focus::BillboardPlay, Key::Enter) => {
                 if let Some(m) = self.billboard.clone() {
-                    self.start_player(&m);
+                    self.open_picker(m, None);
                 }
             }
             (Focus::BillboardMore, Key::Enter) => {
@@ -386,6 +676,13 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, delta_y: f32) {
+        if self.picker.is_some() {
+            return;
+        }
+        if self.screen == Screen::Detail {
+            self.episode_scroll = (self.episode_scroll - delta_y * 72.0).max(0.0);
+            return;
+        }
         if self.screen == Screen::Home {
             self.scroll_y_target =
                 (self.scroll_y_target - delta_y * 90.0).clamp(0.0, self.max_scroll());
@@ -399,13 +696,53 @@ impl App {
 
     pub fn on_click(&mut self, x: f32, y: f32) {
         self.chrome_idle = 0.0;
+        if self.picker.is_some() {
+            let n = self.picker.as_ref().map(|p| p.choices.len()).unwrap_or(0);
+            for i in 0..n.min(8) {
+                if picker_row_rect(i).contains(x, y) {
+                    self.activate_choice(i);
+                    return;
+                }
+            }
+            return;
+        }
+        // search icon (top bar, all screens except player)
+        if self.screen != Screen::Player {
+            if let Some(first) = self.cached_tab_rects.first() {
+                let icon = Rect::new(first.x - 78.0, 28.0, 52.0, 52.0);
+                if icon.contains(x, y) {
+                    self.screen = Screen::Search;
+                    return;
+                }
+            }
+        }
         match self.screen {
+            Screen::Search => {
+                for i in 0..self.search_results.len().min(12) {
+                    if search_card_rect(i).contains(x, y) {
+                        self.search_focus = i;
+                        if let Some(m) = self.search_results.get(i).cloned() {
+                            self.open_detail(m);
+                        }
+                        return;
+                    }
+                }
+                if Rect::new(560.0, 150.0, 800.0, 84.0).contains(x, y) {
+                    self.submit_search();
+                }
+            }
             Screen::Home => {
+                if self.all_catalogs_failed()
+                    && Rect::new(760.0, 640.0, 400.0, 76.0).contains(x, y)
+                {
+                    self.retry_home();
+                    return;
+                }
                 if let Some(pill) = self.pill_at(x, y) {
                     match pill {
                         Focus::BillboardPlay => {
                             if let Some(m) = self.billboard.clone() {
-                                self.start_player(&m);
+                                self.open_picker(m, None);
                             }
                         }
                         Focus::BillboardMore => {
@@ -443,7 +780,19 @@ impl App {
             Screen::Detail => {
                 if self.detail_play_rect().contains(x, y) {
                     if let Some(m) = self.detail.clone() {
-                        self.start_player(&m);
+                        let ep = m.videos.first().cloned();
+                        self.open_picker(m, ep.as_ref());
+                    }
+                    return;
+                }
+                if let Some(m) = self.detail.clone() {
+                    for (i, ep) in m.videos.iter().enumerate() {
+                        if episode_row_rect(i, self.episode_scroll).contains(x, y)
+                            && y > 640.0 && y < 884.0
+                        {
+                            self.open_picker(m.clone(), Some(ep));
+                            return;
+                        }
                     }
                 }
             }
@@ -573,6 +922,12 @@ impl App {
                 renderer.composite();
                 self.draw_detail_glass(renderer, dt);
             }
+            Screen::Search => {
+                renderer.begin(self.viewport, BG);
+                self.draw_search_scene(renderer);
+                renderer.composite();
+                self.draw_search_glass(renderer, dt);
+            }
             Screen::Player => {
                 renderer.begin(self.viewport, BLACK);
                 if let Some(p) = &self.player {
@@ -587,7 +942,166 @@ impl App {
                 self.draw_player_glass(renderer);
             }
         }
+        if self.picker.is_some() {
+            self.draw_picker(renderer);
+        }
+        if let Some((msg, ttl)) = &mut self.toast {
+            *ttl -= dt;
+            let msg = msg.clone();
+            let w = renderer.text_width(&msg, 27.0, FontWeight::Medium) + 72.0;
+            let rect = Rect::new((1920.0 - w) / 2.0, 968.0, w, 64.0);
+            renderer.glass(rect, 32.0, Color::rgba(20, 20, 26, 150));
+            renderer.text(
+                &msg,
+                rect.x + 36.0,
+                rect.y + 17.0,
+                27.0,
+                FontWeight::Medium,
+                WHITE,
+                None,
+            );
+            if *ttl <= 0.0 {
+                self.toast = None;
+            }
+        }
         renderer.flush();
+    }
+
+    fn draw_search_scene(&mut self, r: &mut Renderer) {
+        r.gradient_v(
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            0.0,
+            Color::rgb(23, 23, 28),
+            Color::rgb(13, 13, 15),
+        );
+        self.draw_top_bar_scene(r, false);
+        r.text("Search", MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        if self.search_loading {
+            r.text(
+                "Searching Cinemeta…",
+                MARGIN,
+                300.0,
+                30.0,
+                FontWeight::Medium,
+                WHITE.alpha(0.7),
+                None,
+            );
+        } else if let Some(err) = self.search_error.clone() {
+            r.text_lh(
+                &format!("Search failed: {err}\nCheck your connection and press Enter to retry."),
+                MARGIN,
+                300.0,
+                30.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.75),
+                Some(1400.0),
+                1.4,
+            );
+        } else if self.search_results.is_empty() {
+            r.text(
+                if self.search_submitted.is_empty() {
+                    "Type a title, then press Enter."
+                } else {
+                    "No results. Try another title."
+                },
+                MARGIN,
+                300.0,
+                30.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.65),
+                None,
+            );
+        }
+        let results = self.search_results.clone();
+        for (i, meta) in results.iter().take(12).enumerate() {
+            let rect = search_card_rect(i);
+            self.ensure_image(r, &meta.background, 720);
+            let focused = i == self.search_focus;
+            if focused {
+                r.shadow(rect, 18.0, 34.0, BLACK.alpha(0.6));
+            }
+            r.rect(rect, 18.0, Color::rgb(30, 30, 36));
+            let has = meta
+                .background
+                .as_ref()
+                .map(|u| r.image_cover(u, rect, 18.0, 1.0))
+                .unwrap_or(false);
+            if !has {
+                let t = r.ellipsize(&meta.name, 28.0, FontWeight::SemiBold, rect.w - 40.0);
+                r.text(&t, rect.x + 20.0, rect.y + rect.h - 50.0, 28.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+            }
+            let title = r.ellipsize(&meta.name, 26.0, FontWeight::Medium, rect.w - 6.0);
+            r.text(&title, rect.x + 2.0, rect.y + rect.h + 12.0, 26.0, FontWeight::Medium, WHITE.alpha(if focused { 1.0 } else { 0.88 }), None);
+            let sub = format!(
+                "{}{}",
+                meta.type_,
+                meta.year_label().map(|y| format!(" · {y}")).unwrap_or_default()
+            );
+            r.text(&sub, rect.x + 2.0, rect.y + rect.h + 46.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+        }
+    }
+
+    fn draw_search_glass(&mut self, r: &mut Renderer, dt: f32) {
+        // search field: liquid glass pill with query + caret
+        let field = Rect::new(560.0, 150.0, 800.0, 84.0);
+        r.glass(field, 42.0, Color::rgba(255, 255, 255, 30));
+        let shown = if self.search_query.is_empty() {
+            "Search movies and shows…".to_string()
+        } else {
+            self.search_query.clone()
+        };
+        let alpha = if self.search_query.is_empty() { 0.45 } else { 1.0 };
+        let w = r.text(&shown, field.x + 40.0, field.y + 25.0, 34.0, FontWeight::Medium, WHITE.alpha(alpha), Some(700.0)).0;
+        if (self.time * 1.6) % 1.0 < 0.55 {
+            r.rect(Rect::new(field.x + 44.0 + w, field.y + 24.0, 3.0, 38.0), 1.5, WHITE.alpha(0.9));
+        }
+        if self.search_focus < self.search_results.len() && !self.search_results.is_empty() {
+            let rect = search_card_rect(self.search_focus);
+            r.glass_ring(rect.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
+        }
+        self.draw_top_bar_glass(r, dt);
+    }
+
+    fn draw_picker(&mut self, r: &mut Renderer) {
+        let Some(picker) = &self.picker else { return };
+        let title = picker.title.clone();
+        let pending = picker.pending;
+        let errors = picker.errors.clone();
+        let choices = picker.choices.clone();
+        let focus = picker.focus;
+        // dim backdrop (scene already composited; glass samples it)
+        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
+        let panel = Rect::new(460.0, 190.0, 1000.0, 700.0);
+        r.glass(panel, 28.0, Color::rgba(18, 18, 24, 165));
+        r.text("Choose a stream", panel.x + 48.0, panel.y + 40.0, 38.0, FontWeight::Bold, WHITE, None);
+        let t = r.ellipsize(&title, 27.0, FontWeight::Medium, panel.w - 96.0);
+        r.text(&t, panel.x + 48.0, panel.y + 96.0, 27.0, FontWeight::Medium, WHITE.alpha(0.75), None);
+        if pending > 0 {
+            r.text("Asking addons…", panel.x + 48.0, panel.y + 140.0, 24.0, FontWeight::Regular, WHITE.alpha(0.55), None);
+        }
+        for (i, choice) in choices.iter().take(8).enumerate() {
+            let rect = picker_row_rect(i);
+            if i == focus {
+                r.glass(rect, 18.0, Color::rgba(255, 255, 255, 46));
+            }
+            let label = r.ellipsize(&choice.label, 29.0, FontWeight::SemiBold, rect.w - 200.0);
+            r.text(&label, rect.x + 28.0, rect.y + 12.0, 29.0, FontWeight::SemiBold, WHITE, None);
+            let sub = r.ellipsize(&choice.sub, 23.0, FontWeight::Regular, rect.w - 200.0);
+            r.text(&sub, rect.x + 28.0, rect.y + 48.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+            let badge = match choice.action {
+                ChoiceAction::Direct(_) => "PLAY",
+                ChoiceAction::External(_) => "OPEN",
+                ChoiceAction::Test => "SAMPLE",
+            };
+            let bw = r.text_width(badge, 21.0, FontWeight::SemiBold);
+            r.text(badge, rect.x + rect.w - 28.0 - bw, rect.y + 28.0, 21.0, FontWeight::SemiBold, Color::rgb(74, 222, 128), None);
+        }
+        let mut y = panel.y + panel.h - 44.0;
+        for err in errors.iter().take(2) {
+            r.text(err, panel.x + 48.0, y, 21.0, FontWeight::Regular, WHITE.alpha(0.45), Some(panel.w - 96.0));
+            y += 28.0;
+        }
+        r.text("↑↓ choose · Enter play · Esc close", panel.x + 48.0, panel.y + panel.h - 76.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
     }
 
     /// Scene pass: avatar only (tabs/search are glass, drawn later).
@@ -670,6 +1184,12 @@ impl App {
     }
 
     fn draw_home_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.all_catalogs_failed() && self.scroll_y.value < 700.0 {
+            let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
+            r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
+            let w = r.text_width("Retry", 30.0, FontWeight::SemiBold);
+            r.text("Retry", rect.x + (rect.w - w) / 2.0, rect.y + 22.0, 30.0, FontWeight::SemiBold, Color::rgb(16, 16, 18), None);
+        }
         // billboard pills are glass, floating over the artwork
         if self.billboard.is_some() && self.scroll_y.value < 700.0 {
             let (play, more) = self.pill_rects();
@@ -716,6 +1236,28 @@ impl App {
         r.rect(bb, 22.0, Color::rgb(28, 28, 32));
 
         let Some(meta) = self.billboard.clone() else {
+            if self.all_catalogs_failed() {
+                r.text(
+                    "No connection",
+                    bb.x + 48.0,
+                    bb.y + bb.h - 190.0,
+                    44.0,
+                    FontWeight::Bold,
+                    WHITE,
+                    None,
+                );
+                r.text_lh(
+                    "Origin could not reach the Cinemeta catalog.\nCheck your internet connection, then retry.",
+                    bb.x + 48.0,
+                    bb.y + bb.h - 128.0,
+                    28.0,
+                    FontWeight::Regular,
+                    WHITE.alpha(0.7),
+                    Some(1100.0),
+                    1.4,
+                );
+                return;
+            }
             r.text(
                 "Loading…",
                 bb.x + 48.0,
@@ -1052,8 +1594,50 @@ impl App {
                 1.45,
             );
         }
-        // cast: initial discs + names
-        let cast: Vec<String> = meta.cast.iter().take(4).cloned().collect();
+        // episodes (series): glass rows under the overview
+        if !meta.videos.is_empty() {
+            r.text(
+                &format!("Episodes · {}", meta.videos.len()),
+                x,
+                612.0,
+                30.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
+            for (i, ep) in meta.videos.iter().enumerate() {
+                let rect = episode_row_rect(i, self.episode_scroll);
+                if rect.y < 640.0 || rect.y > 880.0 {
+                    continue;
+                }
+                let hovered = rect.contains(self.mouse.0, self.mouse.1);
+                r.rect(rect, 16.0, WHITE.alpha(if hovered { 0.14 } else { 0.07 }));
+                r.text(
+                    &format!("S{} E{}", ep.season.unwrap_or(0), ep.episode.unwrap_or(0)),
+                    rect.x + 24.0,
+                    rect.y + 18.0,
+                    25.0,
+                    FontWeight::SemiBold,
+                    Color::rgb(74, 222, 128),
+                    None,
+                );
+                let t = r.ellipsize(&ep.title, 26.0, FontWeight::Medium, rect.w - 220.0);
+                r.text(&t, rect.x + 150.0, rect.y + 17.0, 26.0, FontWeight::Medium, WHITE.alpha(0.95), None);
+                if let Some(rel) = &ep.released {
+                    let d: String = rel.chars().take(10).collect();
+                    let w = r.text_width(&d, 22.0, FontWeight::Regular);
+                    r.text(&d, rect.x + rect.w - 24.0 - w, rect.y + 20.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+                }
+            }
+        } else if self.detail_loading {
+            r.text("Loading episodes…", x, 612.0, 26.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+        }
+        // cast: initial discs + names (only when no episode list)
+        let cast: Vec<String> = if meta.videos.is_empty() {
+            meta.cast.iter().take(4).cloned().collect()
+        } else {
+            Vec::new()
+        };
         let hues = [
             Color::rgb(190, 90, 60),
             Color::rgb(70, 110, 170),
@@ -1246,13 +1830,13 @@ impl App {
             Some(1400.0),
         );
         r.text(
-            "Test stream · Big Buck Bunny (Mux public HLS)",
+            &self.player_source.clone(),
             116.0,
             106.0,
             24.0,
             FontWeight::Regular,
             WHITE.alpha(0.65),
-            None,
+            Some(1000.0),
         );
 
         let (pos, dur) = self
@@ -1360,4 +1944,99 @@ pub enum Key {
     Enter,
     Escape,
     Space,
+    Backspace,
+    Char(char),
+}
+
+fn search_card_rect(i: usize) -> Rect {
+    let col = (i % 4) as f32;
+    let row = (i / 4) as f32;
+    Rect::new(
+        MARGIN + col * (CARD_W + CARD_GAP),
+        280.0 + row * 360.0,
+        CARD_W,
+        CARD_H,
+    )
+}
+
+fn episode_row_rect(i: usize, scroll: f32) -> Rect {
+    Rect::new(72.0, 656.0 + i as f32 * 72.0 - scroll, 1240.0, 62.0)
+}
+
+fn picker_row_rect(i: usize) -> Rect {
+    Rect::new(508.0, 372.0 + i as f32 * 84.0, 904.0, 76.0)
+}
+
+fn choice_from(source: &str, st: &Stream) -> Option<StreamChoice> {
+    if st.is_direct() {
+        Some(StreamChoice {
+            label: format!("{} · {}", source, st.label()),
+            sub: st
+                .behavior_hints
+                .filename
+                .clone()
+                .unwrap_or_else(|| "direct stream".into()),
+            action: ChoiceAction::Direct(st.url.clone().unwrap()),
+        })
+    } else if let Some(url) = &st.external_url {
+        Some(StreamChoice {
+            label: st.name.clone().unwrap_or_else(|| source.to_string()),
+            sub: format!(
+                "{} · opens provider page",
+                st.title.clone().unwrap_or_else(|| "stream".into())
+            ),
+            action: ChoiceAction::External(url.clone()),
+        })
+    } else if st.info_hash.is_some() {
+        Some(StreamChoice {
+            label: format!("{} · {}", source, st.label()),
+            sub: "torrent — engine not built yet".into(),
+            action: ChoiceAction::External(String::new()),
+        })
+    } else {
+        None
+    }
+}
+
+fn open_external(url: &str) {
+    if url.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                op: *const u16,
+                file: *const u16,
+                params: *const u16,
+                dir: *const u16,
+                show: i32,
+            ) -> *mut std::ffi::c_void;
+        }
+        let wide = |s: &str| {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let op = wide("open");
+        let file = wide(url);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
 }

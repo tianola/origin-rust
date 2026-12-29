@@ -15,6 +15,8 @@ use std::time::Duration;
 use crate::addon;
 
 pub const CINEMETA: &str = "https://v3-cinemeta.strem.io";
+/// Official public stream-listing addon (provider Rent/Buy links).
+pub const WATCHHUB: &str = "https://watchhub.strem.io";
 
 #[derive(Debug)]
 pub enum NetEvent {
@@ -25,6 +27,19 @@ pub enum NetEvent {
     Image {
         url: String,
         result: Result<DecodedImage, String>,
+    },
+    Search {
+        query: String,
+        result: Result<Vec<addon::Meta>, String>,
+    },
+    Meta {
+        id: String,
+        result: Result<addon::Meta, String>,
+    },
+    Streams {
+        id: String,
+        source: String,
+        result: Result<Vec<addon::Stream>, String>,
     },
 }
 
@@ -45,7 +60,7 @@ pub fn client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .user_agent(concat!("origin-rust/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(20))
         .build()
         .expect("reqwest client")
 }
@@ -160,3 +175,105 @@ fn fetch_image_blocking(
 }
 
 pub type NetReceiver = Receiver<NetEvent>;
+
+fn get_text(client: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
+    client
+        .get(url)
+        .send()
+        .map_err(|e| friendly(&e))?
+        .error_for_status()
+        .map_err(|e| friendly(&e))?
+        .text()
+        .map_err(|e| friendly(&e))
+}
+
+fn friendly(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "timed out — check your connection".into()
+    } else if e.is_connect() {
+        "no connection".into()
+    } else if let Some(status) = e.status() {
+        format!("server answered {status}")
+    } else {
+        e.to_string()
+    }
+}
+
+fn pct(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Search Cinemeta movies + series, merged, movies first by relevance
+/// order preserved per type.
+pub fn fetch_search(client: reqwest::blocking::Client, tx: Sender<NetEvent>, query: String) {
+    std::thread::spawn(move || {
+        let mut metas = Vec::new();
+        let mut last_err: Option<String> = None;
+        for type_ in ["movie", "series"] {
+            let url = addon::catalog_url(
+                CINEMETA,
+                type_,
+                "top",
+                Some(&format!("search={}", pct(&query))),
+            );
+            match get_text(&client, &url)
+                .and_then(|t| addon::CatalogResponse::parse(&t).map_err(|e| e.to_string()))
+            {
+                Ok(resp) => metas.extend(resp.metas),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let result = if metas.is_empty() {
+            match last_err {
+                Some(e) => Err(e),
+                None => Ok(metas),
+            }
+        } else {
+            Ok(metas)
+        };
+        let _ = tx.send(NetEvent::Search { query, result });
+    });
+}
+
+/// Full meta (episodes for series) from Cinemeta.
+pub fn fetch_meta(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    type_: String,
+    id: String,
+) {
+    std::thread::spawn(move || {
+        let url = addon::meta_url(CINEMETA, &type_, &id);
+        let result = get_text(&client, &url)
+            .and_then(|t| addon::MetaResponse::parse(&t).map_err(|e| e.to_string()))
+            .map(|r| r.meta);
+        let _ = tx.send(NetEvent::Meta { id, result });
+    });
+}
+
+/// Stream list from one addon base for a movie/episode id.
+pub fn fetch_streams(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    base: String,
+    source: String,
+    type_: String,
+    id: String,
+) {
+    std::thread::spawn(move || {
+        let url = addon::stream_url(&base, &type_, &id);
+        let result = get_text(&client, &url)
+            .and_then(|t| addon::StreamResponse::parse(&t).map_err(|e| e.to_string()))
+            .map(|r| r.streams);
+        let _ = tx.send(NetEvent::Streams { id, source, result });
+    });
+}

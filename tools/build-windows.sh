@@ -19,4 +19,15 @@ if [ -f "$MPV_DLL" ]; then
 else
     echo "note: libmpv-2.dll not found at $MPV_DLL; copy it next to the exe manually"
 fi
+# ANGLE (Electron 43.8.3 pin, SHA-256 verified at fetch; see
+# ../notes/presentation-packaging-research.md). Presentation on
+# Windows is EGL -> D3D11/DXGI when these sit beside the exe.
+ANGLE_DIR="$DIR/../deps/angle"
+if [ -f "$ANGLE_DIR/libEGL.dll" ]; then
+    cp "$ANGLE_DIR/libEGL.dll" "$ANGLE_DIR/libGLESv2.dll" dist-windows/
+    mkdir -p dist-windows/licenses
+    gzip -9 -c "$ANGLE_DIR/LICENSES.chromium.html" > dist-windows/licenses/LICENSES.chromium.html.gz
+else
+    echo "note: ANGLE DLLs not found in $ANGLE_DIR; GDI/PBO fallback will be used"
+fi
 ls -lh dist-windows/

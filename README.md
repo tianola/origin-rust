@@ -20,7 +20,7 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — proof, honestly
+## Status — 0.2.0, honestly
 
 What works today (verified, see "Verification" below):
 
@@ -31,6 +31,21 @@ What works today (verified, see "Verification" below):
   glass **More info** pill, then *Continue Watching* and wide rounded
   cards, with more rows below (Popular Movies, Popular Shows, Top Rated
   Movies).
+- **Search** (magnifier or type anywhere on the search screen):
+  live Cinemeta movie + series search with glass field and results
+  grid. Detail fetches the full meta: series show an **episode list**
+  (season/episode, title, air date, wheel/arrow scroll).
+- **Stream picker**: Play opens a liquid-glass picker fed by the
+  official public WatchHub addon (provider Rent/Buy listings, opened
+  in your browser), plus direct streams from your own addon when
+  `ORIGIN_STREAM_ADDON=https://your-addon.example` is set, plus a
+  clearly labelled public test-stream sample. Torrent streams are
+  listed but need the torrent engine (roadmap).
+- **Player tracks**: `A` cycles audio, `S` cycles subtitles
+  (including off), with a glass toast naming the track.
+- **Offline honesty**: no connection shows a "No connection" billboard
+  with a glass Retry button; addon timeouts say so; missing libmpv
+  shows an explanatory card; panics land in `origin-rust.log`.
 - **Live data** from the public Cinemeta addon
   (`https://v3-cinemeta.strem.io`): movie + series top catalogs and the
   IMDb-rating catalog. Billboard = first popular movie with artwork.
@@ -52,8 +67,7 @@ What works today (verified, see "Verification" below):
   button hover/press, scrolling.
 - Playback through **libmpv** (render API, video under the UI chrome):
   progress bar with click-to-seek, Space play/pause, ←/→ seek 10 s,
-  F11 fullscreen, Esc back. The proof plays a public test stream
-  (Big Buck Bunny sample MP4) regardless of the title chosen.
+  F11 fullscreen, Esc back, A/S audio/subtitle cycling.
 - Addon protocol module (manifest / catalog / meta / stream parsing,
   tolerant of real-world addon quirks) with unit tests.
 - `--screenshot <path.png> [--screen home|detail|player]` renders under
@@ -69,10 +83,10 @@ What does **not** work yet (roadmap, in order):
 1. Stremio account sign-in, profiles, library / Continue Watching sync
    (the *Continue Watching* row currently shows popular series as
    stand-in content — there is no account yet).
-2. Addon management + real stream selection (the protocol types and URL
-   builders exist and are tested; fetching streams and a stream picker
-   UI are next), subtitles, audio/subtitle track selection.
-3. Search, Discover/Catalogue browsing, My List, Anime tab content
+2. Addon management UI (install/configure/remove your addons;
+   today one stream addon via `ORIGIN_STREAM_ADDON`), subtitles
+   addon, skip intro, next-episode autoplay.
+3. Discover/Catalogue browsing, My List, Anime tab content
    (tabs render and Shows/Movies scroll to their rows; the rest are
    placeholders).
 4. Torrent engine (libtorrent-based, separate DLL like the C apps),
@@ -155,12 +169,28 @@ rustup target add x86_64-pc-windows-gnu
 # -nodefaultlibs, which stops zig generating mingw import libraries.
 ```
 
-The exe is a console-subsystem binary for now (frame-time and mpv
-diagnostics print to the console); it is unsigned, so SmartScreen will
-warn on first run. Nothing is installed on the target machine — it is a
-portable folder.
+Presentation on Windows defaults to async PBO readback + GDI
+(measured 58.8 fps on an RX 580, 29/12/2026). ANGLE (EGL ->
+D3D11/DXGI, the route the reference apps ship; DLLs included) is
+available via `ORIGIN_PRESENT=angle` but presented white on that
+RX 580/driver despite drawing correctly, so it is not the default
+yet. `ORIGIN_PRESENT=pbo|gdi|swap` also work; the chosen mode is
+logged to `origin-rust.log`. The exe is unsigned, so SmartScreen will warn on
+first run (More info -> Run anyway; verify the SHA-256). Nothing is
+installed — it is a portable folder. Release zip:
+`origin-rust_0.2.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
+DLLs, fonts, licences, README) with a `.sha256` sidecar.
 
-## Verification (27/12/2026)
+## Verification
+
+29/12/2026 (0.2.0): search/detail-episodes/home screenshots at
+1920x1080, 1280x720 and 962x541 inspected (`screenshots/verify-*.png`,
+live Cinemeta data; "matrix" search, series episode list, no clipped
+pill text at small size after the glyph-scale fix). Windows PC
+(RX 580) presentation bench + live capture: see PROGRESS.md in the
+project notes and the release notes. `cargo test --release`: 6/6.
+
+27/12/2026 (proof):
 
 - Linux release build runs under Xvfb (Mesa llvmpipe, OpenGL 4.5 core):
   `screenshots/home.png`, `screenshots/detail.png`,
@@ -181,8 +211,8 @@ portable folder.
   llvm-mingw 20251216, verified `PE32+ executable (console) x86-64`;
   imports are Windows system DLLs + UCRT api-ms only (libunwind linked
   statically), `libmpv-2.dll` (118 MB, mpv 0.42) sits next to it and is
-  loaded at runtime. The exe has NOT been run on Windows yet (no Wine
-  in the build VM) — first run on the target PC is still pending.
+  loaded at runtime. First run on the target PC (RX 580) was
+  28/12/2026; see above.
 
 ## Credits
 

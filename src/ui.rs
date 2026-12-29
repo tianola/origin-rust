@@ -146,6 +146,7 @@ pub struct Renderer {
     blur_texs: [Option<glow::Texture>; 2],
     target_size: (i32, i32),
     viewport: (i32, i32, i32, i32),
+    pub window_size: (i32, i32),
     u_blur: Option<glow::UniformLocation>,
 }
 
@@ -389,6 +390,7 @@ impl Renderer {
                 blur_texs: [None, None],
                 target_size: (0, 0),
                 viewport: (0, 0, 1920, 1080),
+                window_size: (1920, 1080),
                 u_blur,
             })
         }
@@ -503,6 +505,13 @@ impl Renderer {
             // down to quarter resolution for the glass backdrop blur, so
             // there is no extra full-screen composite pass.
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            // Letterbox bars outside the 16:9 viewport must be black,
+            // never undefined/white: clear the whole window first.
+            self.gl.disable(glow::SCISSOR_TEST);
+            self.gl
+                .viewport(0, 0, self.window_size.0.max(1), self.window_size.1.max(1));
+            self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
             self.gl
                 .viewport(viewport.0, viewport.1, viewport.2, viewport.3);
             self.gl.scissor(viewport.0, viewport.1, viewport.2, viewport.3);
@@ -592,8 +601,16 @@ impl Renderer {
     /// primitives sample the blurred backdrop. Blur targets are
     /// 480x270 at 1080p, so this costs almost nothing on a real GPU
     /// (RX 580 included) and never blurs at full resolution.
+    pub fn check_error(&self, where_: &str) {
+        let e = unsafe { self.gl.get_error() };
+        if e != 0 {
+            crate::log_line(&format!("gl_error 0x{e:04x} after {where_}"));
+        }
+    }
+
     pub fn composite(&mut self) {
         self.flush();
+        self.check_error("scene flush");
         let (vx, vy, vw, vh) = self.viewport;
         let (bw, bh) = ((vw / 4).max(1), (vh / 4).max(1));
         unsafe {
@@ -613,7 +630,10 @@ impl Renderer {
                 bw,
                 bh,
                 glow::COLOR_BUFFER_BIT,
-                glow::LINEAR,
+                // NEAREST is required when resolving a multisampled
+                // default framebuffer; LINEAR is INVALID_OPERATION there
+                // (some drivers then leave the backdrop undefined).
+                glow::NEAREST,
             );
             self.gl.use_program(Some(self.blur_program));
             self.gl.bind_vertex_array(Some(self.blur_vao));
@@ -640,6 +660,10 @@ impl Renderer {
             }
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             self.gl.viewport(vx, vy, vw, vh);
+            let e = self.gl.get_error();
+            if e != 0 {
+                crate::log_line(&format!("gl_error 0x{e:04x} after composite"));
+            }
             self.gl.enable(glow::BLEND);
             self.gl
                 .blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
@@ -1191,7 +1215,11 @@ impl Renderer {
         line_height: f32,
     ) -> (f32, f32) {
         let layout = self.layout(text, size, weight, max_width, line_height);
-        let scale = self.scale;
+        // Rasterise at >=1x layout scale: sub-1x glyph placement
+        // shifted text down by half a line at small window sizes
+        // (962x541 pill/tab text clipped). GL linear filtering
+        // downscales the atlas cleanly instead.
+        let scale = self.scale.max(1.0);
         // Collect glyph quads first (atlas upload borrows self mutably).
         let mut quads: Vec<(Rect, [f32; 4])> = Vec::with_capacity(layout.glyphs.len());
         for (glyph, line_y) in &layout.glyphs {
@@ -1221,8 +1249,23 @@ fn compile_program(
 ) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program().map_err(|e| e.to_string())?;
+        // Dual dialect: desktop GL 3.3 core, or GLES 3.0 under ANGLE
+        // (Windows presentation path). Bodies are ES-compatible.
+        let version = gl.get_parameter_string(glow::VERSION);
+        let es = version.contains("OpenGL ES");
         for (kind, src) in [(glow::VERTEX_SHADER, vert), (glow::FRAGMENT_SHADER, frag)] {
             let shader = gl.create_shader(kind).map_err(|e| e.to_string())?;
+            let adapted;
+            let src = if es {
+                adapted = src.replacen(
+                    "#version 330 core",
+                    "#version 300 es\nprecision highp float;",
+                    1,
+                );
+                &adapted
+            } else {
+                src
+            };
             gl.shader_source(shader, src);
             gl.compile_shader(shader);
             if !gl.get_shader_compile_status(shader) {
