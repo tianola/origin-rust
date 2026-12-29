@@ -1,6 +1,13 @@
 //! Phase 2 downloads: persisted download list (torrent + direct HTTP),
 //! direct-download worker with Range resume and pause.
 //!
+//! A `DownloadItem` exists only because the user explicitly pressed
+//! download. Opening/pasting a magnet or a stream plays it as a
+//! stream from the torrent cache (`magnet_stream_request` +
+//! `TorrentEngine::start_stream`) and must never create an entry
+//! here or write to the downloads folder; the helpers below keep
+//! those two intents as separate, named operations for callers.
+//!
 //! The list is stored through `session::save_protected` (DPAPI on
 //! Windows, 0600 file on Linux dev) because a direct-stream URL can
 //! embed a debrid/addon token — same treatment as addon transport
@@ -71,6 +78,56 @@ pub struct DownloadItem {
     pub error: Option<String>,
     #[serde(default)]
     pub created_ms: i64,
+}
+
+/// Play-now intent for a pasted/opened magnet: a stream request for
+/// `TorrentEngine::start_stream`. Creates no `DownloadItem` and
+/// touches no downloads folder.
+pub fn magnet_stream_request(uri: &str) -> Result<crate::torrent::TorrentRequest, String> {
+    crate::torrent::TorrentRequest::from_magnet(uri)
+}
+
+/// Explicit-download intent for a magnet: the persisted entry the
+/// caller adds only when the user pressed download. Pair with
+/// `TorrentEngine::start_download` and fill `dest_path` from
+/// `StartedTorrent::file_path()` once metadata resolves.
+pub fn magnet_download_item(
+    id: String,
+    title: String,
+    req: &crate::torrent::TorrentRequest,
+    created_ms: i64,
+) -> DownloadItem {
+    DownloadItem {
+        id,
+        title,
+        kind: DownloadKind::Torrent,
+        state: DownloadState::Queued,
+        info_hash: req.info_hash.clone(),
+        file_idx: req.file_idx,
+        trackers: req.trackers.clone(),
+        url: String::new(),
+        dest_path: String::new(),
+        total_bytes: 0,
+        downloaded_bytes: 0,
+        error: None,
+        created_ms,
+    }
+}
+
+/// A download destination must not live inside the streaming cache:
+/// cache eviction would delete a file the user explicitly saved.
+pub fn validate_download_dest(
+    dest: &std::path::Path,
+    cache_root: &std::path::Path,
+) -> Result<(), String> {
+    if crate::torrent::path_is_within(dest, cache_root) {
+        return Err(format!(
+            "download destination {} is inside the streaming cache {}; choose another folder",
+            dest.display(),
+            cache_root.display()
+        ));
+    }
+    Ok(())
 }
 
 impl DownloadItem {
@@ -206,6 +263,9 @@ pub fn run_direct_download(
     dest: &std::path::Path,
     progress: &Arc<DirectProgress>,
 ) -> DirectOutcome {
+    if let Err(e) = validate_download_dest(dest, &crate::torrent::torrent_cache_root_path()) {
+        return DirectOutcome::Error(e);
+    }
     let part = part_path(dest);
     let existing = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let mut req = client.get(url);
@@ -331,5 +391,38 @@ mod tests {
         let back: DownloadItem = serde_json::from_str(&json).unwrap();
         assert_eq!(back.kind, DownloadKind::Torrent);
         assert_eq!(back.state, DownloadState::Downloading);
+    }
+
+    #[test]
+    fn magnet_stream_vs_explicit_download_intent() {
+        let uri = "magnet:?xt=urn:btih:88594aaacbde40ef3e2510c47374ec0aa396c08e&dn=Big%20Buck%20Bunny&tr=udp%3A%2F%2Ftracker.example.org%3A80%2Fannounce";
+        // Play-now: just a stream request, no download entry.
+        let req = magnet_stream_request(uri).unwrap();
+        assert_eq!(req.info_hash, "88594aaacbde40ef3e2510c47374ec0aa396c08e");
+        assert_eq!(req.file_idx, None);
+        // Explicit download: a queued torrent entry carrying the
+        // same request, destination filled after metadata resolves.
+        let item = magnet_download_item("dl-1".into(), "Big Buck Bunny".into(), &req, 42);
+        assert_eq!(item.kind, DownloadKind::Torrent);
+        assert_eq!(item.state, DownloadState::Queued);
+        assert_eq!(item.info_hash, req.info_hash);
+        assert_eq!(item.trackers, req.trackers);
+        assert!(item.dest_path.is_empty());
+        assert!(magnet_stream_request("not a magnet").is_err());
+    }
+
+    #[test]
+    fn download_dest_outside_streaming_cache() {
+        let cache = std::path::Path::new("/home/u/.cache/origin-rust/torrents");
+        assert!(validate_download_dest(
+            std::path::Path::new("/home/u/Downloads/OriginRust/movie.mkv"),
+            cache
+        )
+        .is_ok());
+        assert!(validate_download_dest(
+            std::path::Path::new("/home/u/.cache/origin-rust/torrents/abc/movie.mkv"),
+            cache
+        )
+        .is_err());
     }
 }

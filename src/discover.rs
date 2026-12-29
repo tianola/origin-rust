@@ -135,7 +135,7 @@ pub fn sources_for(mode: DiscoverMode, addons: &Addons) -> Vec<CatalogSource> {
         if addon.base() == CINEMETA {
             continue;
         }
-        for cat in &addon.manifest.catalogs {
+        for cat in addon.manifest.valid_catalogs() {
             let anime = is_anime_catalog(cat, &addon.manifest.name);
             if mode == DiscoverMode::Anime && !anime {
                 continue;
@@ -162,29 +162,59 @@ fn source_from_catalog(
     cat: &CatalogDef,
     anime: bool,
 ) -> CatalogSource {
-    let genre_options = cat
-        .extra
-        .iter()
-        .find(|e| e.name == "genre")
-        .map(|e| e.options.clone())
-        .unwrap_or_default();
     CatalogSource {
-        label: format!(
-            "{addon_name} · {}",
-            if cat.name.is_empty() {
-                &cat.id
-            } else {
-                &cat.name
-            }
-        ),
+        label: format!("{addon_name} · {}", cat.display_name()),
         base: base.to_string(),
         type_: cat.type_.clone(),
         catalog_id: cat.id.clone(),
-        genre_options,
-        supports_search: cat.extra.iter().any(|e| e.name == "search"),
-        supports_skip: cat.extra.iter().any(|e| e.name == "skip"),
+        genre_options: cat.genre_options(),
+        supports_search: cat.supports_extra("search"),
+        supports_skip: cat.supports_extra("skip"),
         is_anime: anime,
     }
+}
+
+/// Sane default cap for addon Home rows (the fixed Cinemeta rows
+/// come on top of these).
+pub const HOME_ADDON_ROW_CAP: usize = 12;
+
+/// Home row sources from installed addons: every catalog that can be
+/// fetched with no extra props (required search/genre catalogs are
+/// excluded — they would error or come back empty as a bare row),
+/// labelled "Addon · Catalog", in installed (account) order,
+/// de-duped by (base, type, catalog id), capped at `cap` rows.
+/// Cinemeta is excluded: Home already has its fixed Cinemeta rows,
+/// and the account copy would duplicate them.
+pub fn home_sources(addons: &Addons, cap: usize) -> Vec<CatalogSource> {
+    let mut out: Vec<CatalogSource> = Vec::new();
+    for addon in &addons.installed {
+        if out.len() >= cap {
+            break;
+        }
+        let base = addon.base();
+        if base == CINEMETA {
+            continue;
+        }
+        for cat in addon.manifest.home_catalogs() {
+            if out.len() >= cap {
+                break;
+            }
+            if out
+                .iter()
+                .any(|s| s.base == base && s.type_ == cat.type_ && s.catalog_id == cat.id)
+            {
+                continue;
+            }
+            let anime = is_anime_catalog(&cat, &addon.manifest.name);
+            out.push(source_from_catalog(
+                &addon.manifest.name,
+                &base,
+                &cat,
+                anime,
+            ));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -402,6 +432,58 @@ mod tests {
             .unwrap();
         assert!(top.supports_search);
         assert_eq!(top.genre_options, vec!["Action".to_string()]);
+    }
+
+    #[test]
+    fn home_sources_skip_required_extras_cinemeta_and_cap() {
+        let mk = |url: &str, manifest: serde_json::Value| {
+            InstalledAddon::from_descriptor(
+                serde_json::json!({"transportUrl": url, "manifest": manifest, "flags": {}}),
+                AddonSource::Account,
+            )
+            .unwrap()
+        };
+        let mut addons = Addons::default();
+        addons.installed.push(mk(
+            "https://v3-cinemeta.strem.io/manifest.json",
+            serde_json::json!({"id": "com.linvo.cinemeta", "name": "Cinemeta",
+                "resources": ["catalog"], "types": ["movie"],
+                "catalogs": [{"type": "movie", "id": "top", "name": "Popular"}]}),
+        ));
+        addons.installed.push(mk(
+            "https://a.example/cfg/manifest.json?token=sekret",
+            serde_json::json!({"id": "a", "name": "Addon A",
+            "resources": ["catalog"], "types": ["movie", "anime"],
+            "catalogs": [
+                {"type": "movie", "id": "top", "name": "A Top",
+                 "extraSupported": ["search", "skip"]},
+                {"type": "anime", "id": "search", "name": "A Search",
+                 "extra": [{"name": "search", "isRequired": true}]},
+                {"type": "movie", "id": "top", "name": "A Top dupe"},
+                {"type": "movie", "id": "genre", "name": "A Genre",
+                 "extra": [{"name": "genre", "isRequired": true}]}
+            ]}),
+        ));
+        addons.installed.push(mk(
+            "https://b.example/manifest.json",
+            serde_json::json!({"id": "b", "name": "Addon B",
+                "resources": ["catalog"], "types": ["series"],
+                "catalogs": [{"type": "series", "id": "new", "name": "B New"}]}),
+        ));
+
+        let rows = home_sources(&addons, HOME_ADDON_ROW_CAP);
+        assert_eq!(
+            rows.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["Addon A · A Top", "Addon B · B New"]
+        );
+        // Config query preserved in the row base for fetch_catalog.
+        assert_eq!(rows[0].base, "https://a.example/cfg?token=sekret");
+        assert!(rows[0].supports_search && rows[0].supports_skip);
+
+        let capped = home_sources(&addons, 1);
+        assert_eq!(capped.len(), 1);
+        assert!(home_sources(&addons, 0).is_empty());
+        assert!(home_sources(&Addons::default(), HOME_ADDON_ROW_CAP).is_empty());
     }
 
     #[test]

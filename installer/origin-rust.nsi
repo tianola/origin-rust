@@ -18,9 +18,9 @@ Unicode True
 !include "LogicLib.nsh"
 
 !define APPNAME "Origin Rust"
-!define APPVERSION "0.8.0"
+!define APPVERSION "0.9.0"
 !define PUBLISHER "tianola"
-!define STAGE "..\dist-windows\origin-rust_0.8.0_windows_portable"
+!define STAGE "..\dist-windows\origin-rust_0.9.0_windows_portable"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\OriginRust"
 !define RUNKEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -30,7 +30,7 @@ InstallDir "$LOCALAPPDATA\Programs\OriginRust"
 InstallDirRegKey HKCU "${UNINSTKEY}" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-VIProductVersion "0.8.0.0"
+VIProductVersion "0.9.0.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "FileVersion" "${APPVERSION}"
 VIAddVersionKey "ProductVersion" "${APPVERSION}"

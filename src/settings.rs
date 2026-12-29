@@ -37,6 +37,18 @@ pub struct Settings {
     /// tray icon is a behaviour change the user opts into in Settings.
     #[serde(default)]
     pub tray_icon: bool,
+    /// Auto best-source picker on Play (0.9.0). Default on.
+    #[serde(default = "default_true")]
+    pub auto_best: bool,
+    /// 0 auto, else 2160/1080/720.
+    #[serde(default)]
+    pub preferred_quality: u32,
+    /// 0 = no cap.
+    #[serde(default)]
+    pub max_size_gb: f64,
+    /// Epoch secs of last startup update check (once/day max).
+    #[serde(default)]
+    pub last_update_check: i64,
 }
 
 fn default_present() -> String {
@@ -67,6 +79,10 @@ impl Default for Settings {
             high_contrast: false,
             onboarding_done: false,
             tray_icon: false,
+            auto_best: true,
+            preferred_quality: 0,
+            max_size_gb: 0.0,
+            last_update_check: 0,
         }
     }
 }

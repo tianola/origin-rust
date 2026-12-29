@@ -11,6 +11,30 @@ Origin Rust is unofficial and not affiliated with Stremio. It ships
 empty: no account, no keys, no bundled addons beyond the public
 Cinemeta catalog and WatchHub listings, no channel lists.
 
+## [0.9.0] — 2026-12-29 — Widescreen, account addons, cache streaming, auto best source
+
+- **Widescreen/fullscreen**: layout width follows window aspect (1080
+  units tall), UI fills maximized/F11/windowed at 21:9, 16:9, 16:10,
+  4:3 with no black bars; only video letterboxes for its own aspect.
+- **Account addons just work**: sign-in loads every account addon;
+  catalog addons become Home rows, search queries every searchable
+  addon, meta tries addon sources then Cinemeta, streams/subtitles
+  from all addons. Configured addons (config in URL path/query,
+  AIOStreams/AIOMetadata shapes) parse leniently, never silently
+  dropped — dropped/filtered addons are explained in UI.
+- **Cache streaming like Stremio**: torrent pieces cached on disk,
+  player reads via local HTTP Range, seek reprioritises, replay hits
+  cache, cap+eviction. Magnet/deep links stream immediately;
+  download only on explicit D.
+- **Auto best source**: Play ranks all sources (seeders, quality,
+  HDR/DV, cached, codec, size, prefs) and streams the best with
+  transparent reason; dead swarm falls back to next source; manual
+  picker override; Settings quality/max-size.
+- **Update prompt**: startup check once/day, glass banner, verified
+  download, install on confirm, opt-out respected.
+- Parity pass vs stremio-origin reference (plain search icon, flat
+  tab pill); extra Live TV/For You tabs documented deviation.
+
 ## [0.8.0] — 2026-12-29 — Deep links, Windows integration, backup
 
 - **Deep links**: any non-flag argument (protocol-handler/browser

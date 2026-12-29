@@ -26,6 +26,30 @@ pub struct StreamFacts {
     pub seeders: Option<u64>,
     pub size_bytes: Option<u64>,
     pub hdr: bool,
+    pub dolby_vision: bool,
+    pub cached: bool,
+    pub dual_audio: bool,
+    /// hevc/av1/h264 bonus class: 2 hevc/av1, 1 h264, 0 unknown.
+    pub codec: u32,
+    /// remux/bluray/web-dl source class 3/2/1/0.
+    pub source_class: u32,
+}
+
+/// User preferences for the automatic best-source picker (0.9.0).
+#[derive(Debug, Clone, Copy)]
+pub struct Prefs {
+    /// 0 = auto (best available), else preferred vertical res.
+    pub preferred_quality: u32,
+    /// 0 = no cap.
+    pub max_size_gb: f64,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            preferred_quality: 0,
+            max_size_gb: 0.0,
+        }
+    }
 }
 
 pub fn classify(st: &Stream) -> StreamClass {
@@ -77,6 +101,33 @@ pub fn parse_facts(st: &Stream) -> StreamFacts {
         seeders: parse_seeders(&text),
         size_bytes: parse_size(&text),
         hdr: text.contains("hdr") || text.contains("dolby vision") || text.contains(" dv "),
+        dolby_vision: text.contains("dolby vision")
+            || text.contains(" dv ")
+            || text.contains("dovi"),
+        cached: text.contains("cached") || text.contains("[rd+]") || text.contains("⚡"),
+        dual_audio: text.contains("dual")
+            || text.contains("multi audio")
+            || text.contains("multi-audio"),
+        codec: if text.contains("hevc")
+            || text.contains("x265")
+            || text.contains("av1")
+            || text.contains("h.265")
+        {
+            2
+        } else if text.contains("x264") || text.contains("h.264") || text.contains("avc") {
+            1
+        } else {
+            0
+        },
+        source_class: if text.contains("remux") {
+            3
+        } else if text.contains("bluray") || text.contains("blu-ray") {
+            2
+        } else if text.contains("web-dl") || text.contains("webdl") || text.contains("webrip") {
+            1
+        } else {
+            0
+        },
     }
 }
 
@@ -140,9 +191,13 @@ fn first_number(text: &str) -> Option<f64> {
 /// Deterministic score; higher is better. Class dominates, then
 /// quality, seeders (log-ish buckets), then size sanity.
 pub fn score(facts: &StreamFacts) -> i64 {
+    score_with(facts, &Prefs::default())
+}
+
+pub fn score_with(facts: &StreamFacts, prefs: &Prefs) -> i64 {
     let class = facts.class.unwrap_or(StreamClass::Other) as i64;
     let mut s: i64 = (3 - class) * 1_000_000;
-    s += facts.quality as i64 * 100;
+    s += facts.quality as i64 * 20;
     if facts.hdr {
         s += 2_500;
     }
@@ -161,7 +216,59 @@ pub fn score(facts: &StreamFacts) -> i64 {
             s -= 2_000;
         }
     }
+    if facts.dolby_vision {
+        s += 1_800;
+    }
+    if facts.cached {
+        s += 20_000;
+    }
+    if facts.dual_audio {
+        s += 900;
+    }
+    s += facts.codec as i64 * 700;
+    s += facts.source_class as i64 * 800;
+    // Dead swarm is a hard demotion for auto-pick (fallback still lists it).
+    if facts.class == Some(StreamClass::Torrent) {
+        match facts.seeders {
+            Some(0) => s -= 60_000,
+            Some(n) if n < 3 => s -= 25_000,
+            _ => {}
+        }
+    }
+    if prefs.preferred_quality > 0 && facts.quality > 0 {
+        let diff = (facts.quality as i64 - prefs.preferred_quality as i64).abs();
+        s -= diff * 30;
+        if facts.quality == prefs.preferred_quality {
+            s += 5_000;
+        }
+    }
+    if prefs.max_size_gb > 0.0 {
+        if let Some(size) = facts.size_bytes {
+            if size as f64 / 1_073_741_824.0 > prefs.max_size_gb {
+                s -= 80_000;
+            }
+        }
+    }
     s
+}
+
+/// Fallback decision: swarm dead/slow -> try next source.
+pub fn should_fallback(
+    elapsed_secs: f32,
+    seeders: Option<u64>,
+    downloaded_bytes: u64,
+    first_frame: bool,
+) -> bool {
+    if first_frame {
+        return false;
+    }
+    if elapsed_secs > 25.0 && downloaded_bytes == 0 {
+        return true;
+    }
+    if elapsed_secs > 15.0 && seeders == Some(0) && downloaded_bytes == 0 {
+        return true;
+    }
+    false
 }
 
 /// Human explanation of the parsed facts, shown beside "Best pick".
@@ -176,8 +283,13 @@ pub fn explain(facts: &StreamFacts) -> String {
     if facts.quality > 0 {
         parts.push(format!("{}p", facts.quality));
     }
-    if facts.hdr {
+    if facts.dolby_vision {
+        parts.push("Dolby Vision".into());
+    } else if facts.hdr {
         parts.push("HDR".into());
+    }
+    if facts.cached {
+        parts.push("cached".into());
     }
     if let Some(n) = facts.seeders {
         parts.push(format!("{n} seeders"));
@@ -252,5 +364,32 @@ mod tests {
         assert!(score(&a) > score(&c), "quality beats seeders at same class");
         assert!(explain(&b).contains("1080p"));
         assert!(explain(&b).contains("800 seeders"));
+    }
+
+    #[test]
+    fn auto_best_prefers_seeded_cached_and_prefs() {
+        let dead = parse_facts(&stream(
+            r#"{"infoHash":"a","title":"2160p DV remux 👤 0 💾 40 GB"}"#,
+        ));
+        let alive = parse_facts(&stream(
+            r#"{"infoHash":"b","title":"1080p WEB-DL x265 👤 1240 💾 2.1 GB"}"#,
+        ));
+        assert!(score(&alive) > score(&dead), "dead swarm demoted");
+        let cached = parse_facts(&stream(
+            r#"{"infoHash":"c","title":"1080p cached ⚡ 👤 5 💾 2 GB"}"#,
+        ));
+        assert!(score(&cached) > score(&alive) - 20_000);
+        let prefs = Prefs {
+            preferred_quality: 1080,
+            max_size_gb: 10.0,
+        };
+        let huge = parse_facts(&stream(
+            r#"{"infoHash":"d","title":"2160p 👤 5000 💾 60 GB"}"#,
+        ));
+        assert!(score_with(&alive, &prefs) > score_with(&huge, &prefs));
+        assert!(should_fallback(26.0, Some(10), 0, false));
+        assert!(should_fallback(16.0, Some(0), 0, false));
+        assert!(!should_fallback(30.0, Some(0), 0, true));
+        assert!(!should_fallback(5.0, Some(0), 0, false));
     }
 }

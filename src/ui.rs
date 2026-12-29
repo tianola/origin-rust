@@ -15,6 +15,11 @@ use glow::HasContext;
 use crate::text::{FontWeight, Layout, TextEngine};
 
 pub const LAYOUT_W: f32 = 1920.0;
+/// Layout width for a window aspect: height fixed at 1080 units,
+/// width follows aspect (widescreen fills, no letterbox bars).
+pub fn layout_w_for(win_w: u32, win_h: u32) -> f32 {
+    (LAYOUT_H * win_w as f32 / win_h.max(1) as f32).clamp(1280.0, 2880.0)
+}
 pub const LAYOUT_H: f32 = 1080.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,6 +153,8 @@ pub struct Renderer {
     viewport: (i32, i32, i32, i32),
     pub window_size: (i32, i32),
     u_blur: Option<glow::UniformLocation>,
+    u_layout: Option<glow::UniformLocation>,
+    pub layout_w: f32,
     /// Accessibility text scale (1.0 / 1.15 / 1.30), set by App from
     /// Settings every frame. Applied inside the text layout path so
     /// every measurement (text_width/ellipsize/wrap) agrees with what
@@ -169,13 +176,14 @@ out vec2 v_uv;
 out vec4 v_color;
 out vec4 v_rect;
 out vec3 v_misc;
+uniform vec2 u_layout;
 void main() {
     v_pos = a_pos;
     v_uv = a_uv;
     v_color = a_color;
     v_rect = a_rect;
     v_misc = a_misc;
-    gl_Position = vec4(a_pos.x / 960.0 - 1.0, 1.0 - a_pos.y / 540.0, 0.0, 1.0);
+    gl_Position = vec4(a_pos.x / (u_layout.x * 0.5) - 1.0, 1.0 - a_pos.y / (u_layout.y * 0.5), 0.0, 1.0);
 }
 "#;
 
@@ -188,6 +196,7 @@ in vec3 v_misc;
 uniform sampler2D u_tex;
 uniform sampler2D u_blur;
 uniform float u_aa;
+uniform vec2 u_layout;
 out vec4 frag;
 float sd_round_box(vec2 p, vec2 b, float r) {
     vec2 q = abs(p) - b + r;
@@ -205,10 +214,10 @@ void main() {
         // pseudo-normal from the rect centre (exact enough for pills/cards)
         vec2 n = normalize(p / max(v_rect.zw, vec2(1.0)) + vec2(0.0001));
         float edge = smoothstep(-34.0, 0.0, d);          // 0 centre -> 1 rim
-        vec2 uv = vec2(v_pos.x / 1920.0, 1.0 - v_pos.y / 1080.0);
+        vec2 uv = vec2(v_pos.x / u_layout.x, 1.0 - v_pos.y / u_layout.y);
         // refraction: bend the backdrop sample outward near the rim,
         // strongest in the last few px like a real glass edge
-        vec2 refract = n * (edge * edge) * vec2(16.0 / 1920.0, -16.0 / 1080.0);
+        vec2 refract = n * (edge * edge) * vec2(16.0 / u_layout.x, -16.0 / u_layout.y);
         vec3 back = texture(u_blur, uv + refract).rgb;
         // saturation + brightness lift through the glass (Apple-style)
         float luma = dot(back, vec3(0.299, 0.587, 0.114));
@@ -363,6 +372,7 @@ impl Renderer {
             let u_aa = gl.get_uniform_location(program, "u_aa");
             let u_tex = gl.get_uniform_location(program, "u_tex");
             let u_blur = gl.get_uniform_location(program, "u_blur");
+            let u_layout = gl.get_uniform_location(program, "u_layout");
 
             let blur_program = compile_program(&gl, BLUR_VERT, BLUR_FRAG)?;
             let blur_vao = gl.create_vertex_array().map_err(|e| e.to_string())?;
@@ -396,6 +406,8 @@ impl Renderer {
                 scale: 1.0,
                 u_aa,
                 u_tex,
+                u_layout,
+                layout_w: LAYOUT_W,
                 video_fbo: None,
                 video_tex: None,
                 video_size: (0, 0),
@@ -499,7 +511,7 @@ impl Renderer {
     pub fn draw_video(&mut self, tex: glow::Texture) {
         self.quad(
             tex,
-            Rect::new(0.0, 0.0, LAYOUT_W, LAYOUT_H),
+            Rect::new(0.0, 0.0, self.layout_w, LAYOUT_H),
             [0.0, 1.0, 1.0, 0.0],
             [WHITE; 4],
             0.0,
@@ -520,6 +532,7 @@ impl Renderer {
     /// blurred copy of the artwork behind them (see `composite`).
     pub fn begin(&mut self, viewport: (i32, i32, i32, i32), clear: Color) {
         self.scale = viewport.3 as f32 / LAYOUT_H;
+        self.layout_w = layout_w_for(viewport.2.max(1) as u32, viewport.3.max(1) as u32);
         self.viewport = viewport;
         self.batch.clear();
         self.segments.clear();
@@ -716,6 +729,9 @@ impl Renderer {
             }
             if let Some(loc) = &self.u_blur {
                 self.gl.uniform_1_i32(Some(loc), 1);
+            }
+            if let Some(loc) = &self.u_layout {
+                self.gl.uniform_2_f32(Some(loc), self.layout_w, LAYOUT_H);
             }
             self.gl.active_texture(glow::TEXTURE1);
             self.gl

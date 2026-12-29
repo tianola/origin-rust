@@ -42,6 +42,13 @@ const TABS: [&str; 8] = [
     "My List",
 ];
 const MARGIN: f32 = 48.0;
+/// Current layout width (1080 units tall, width by aspect), mirrored
+/// for free rect helpers. Set every frame from the real viewport.
+static LAYOUT_W_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1920.0f32.to_bits());
+fn lw() -> f32 {
+    f32::from_bits(LAYOUT_W_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
 const BILLBOARD: Rect = Rect::new(48.0, 112.0, 1824.0, 825.0);
 const CARD_W: f32 = 435.0;
 const CARD_H: f32 = 245.0;
@@ -59,7 +66,7 @@ const PICKER_VISIBLE: usize = 6;
 /// Rows 10-16 act on Enter/Space/click only (never Left/Right):
 /// registering a protocol handler or applying an import must be a
 /// deliberate press, not a sideways nudge.
-const SETTINGS_ROWS: usize = 17;
+const SETTINGS_ROWS: usize = 20;
 const SETTINGS_VISIBLE: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,9 +125,20 @@ struct Picker {
     scroll: usize,
     subtitles: Vec<(String, Subtitle)>,
     subs_pending: usize,
+    /// Auto best-source: play best when all addons answered;
+    /// any manual key/click cancels (override stays available).
+    auto: bool,
 }
 
 impl Picker {
+    fn best_playable(&self) -> Option<usize> {
+        self.choices
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.action, ChoiceAction::Direct(_) | ChoiceAction::Torrent(_)))
+            .max_by_key(|(_, c)| c.score)
+            .map(|(i, _)| i)
+    }
     fn best_direct(&self) -> Option<usize> {
         self.choices
             .iter()
@@ -250,6 +268,9 @@ pub struct App {
     engine: Option<std::sync::Arc<TorrentEngine>>,
     torrent_playback: Option<TorrentPlayback>,
     torrent_pending: Option<TorrentPending>,
+    fallback_queue: Vec<StreamChoice>,
+    fallback_ctx: Option<(Meta, Option<Video>, String, Vec<(String, Subtitle)>)>,
+    update_prompt_dismissed: String,
     torrent_mock_stats: Option<TorrentStatsView>,
     downloads: Vec<DownloadItem>,
     downloads_focus: usize,
@@ -379,6 +400,20 @@ struct Onboarding {
 }
 
 impl App {
+    /// Layout width in units: height fixed 1080, width follows the
+    /// window aspect so widescreen fills with no black bars (0.9.0).
+    pub fn view_w(&self) -> f32 {
+        let w =
+            crate::ui::layout_w_for(self.viewport.2.max(1) as u32, self.viewport.3.max(1) as u32);
+        LAYOUT_W_BITS.store(w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        w
+    }
+    fn cx(&self, w: f32) -> f32 {
+        (self.view_w() - w) / 2.0
+    }
+    fn billboard(&self) -> Rect {
+        Rect::new(MARGIN, 112.0, self.view_w() - 2.0 * MARGIN, 825.0)
+    }
     pub fn new(
         tx: Sender<NetEvent>,
         get_proc: extern "C" fn(
@@ -540,6 +575,9 @@ impl App {
             engine: None,
             torrent_playback: None,
             torrent_pending: None,
+            fallback_queue: Vec::new(),
+            fallback_ctx: None,
+            update_prompt_dismissed: String::new(),
             torrent_mock_stats: None,
             downloads,
             downloads_focus: 0,
@@ -718,10 +756,20 @@ impl App {
             let sec = app.keys.trakt_client_secret.clone();
             app.trakt_secret_field.set(&sec);
         }
-        if !fixture && app.settings.check_updates {
+        let now = crate::storage::now_epoch_ms() / 1000;
+        if !fixture
+            && crate::update::should_check_now(
+                app.settings.check_updates,
+                app.settings.last_update_check,
+                now,
+            )
+        {
+            app.settings.last_update_check = now;
+            app.settings.save();
             net::check_update(app.client.clone(), app.tx.clone());
         }
         app.rebuild_cw_row();
+        app.refresh_addon_home_rows();
         app
     }
 
@@ -830,6 +878,28 @@ impl App {
         self.card_scales[0] = vec![Spring::new(1.0); self.rows[0].metas.len()];
     }
 
+    /// Home rows from installed catalog addons (0.9.0: account
+    /// addons just work). Rebuilt on sign-in/install/remove/sign-out;
+    /// fixed Cinemeta rows stay first, addon rows append labelled.
+    fn refresh_addon_home_rows(&mut self) {
+        self.rows.truncate(4);
+        self.card_scales.truncate(4);
+        let sources =
+            crate::discover::home_sources(&self.addons, crate::discover::HOME_ADDON_ROW_CAP);
+        for (i, src) in sources.iter().enumerate() {
+            self.rows.push(Row::new(&src.label));
+            self.card_scales.push(Vec::new());
+            net::fetch_catalog(
+                self.client.clone(),
+                self.tx.clone(),
+                &format!("addon:{i}"),
+                &src.base,
+                &src.type_,
+                &src.catalog_id,
+            );
+        }
+    }
+
     fn apply_sync_bundle(&mut self, bundle: SyncBundle) {
         self.user = Some(bundle.user.clone());
         self.auth_key = Some(bundle.auth_key.clone());
@@ -843,8 +913,9 @@ impl App {
             .map(|raw| LibraryItem { raw })
             .filter(|i| !i.id().is_empty())
             .collect();
+        let mut dropped = Vec::new();
         if let Some(descriptors) = bundle.descriptors {
-            self.addons.apply_account_collection(descriptors);
+            dropped = self.addons.apply_account_collection(descriptors);
         }
         if !self.fixture {
             save_session(&bundle.user, &bundle.auth_key);
@@ -852,6 +923,15 @@ impl App {
         self.persist_library();
         self.persist_addons();
         self.rebuild_cw_row();
+        self.refresh_addon_home_rows();
+        if !dropped.is_empty() {
+            self.addons_status = Some(format!(
+                "{}: {}",
+                self.t("Some account addons could not load"),
+                dropped.join(" · ")
+            ));
+            self.toast(self.addons_status.clone().unwrap());
+        }
         if let Some(note) = bundle.sync_note {
             self.toast(format!("{} {note}", self.t("Signed in.")));
         }
@@ -873,6 +953,7 @@ impl App {
         // into a different account).
         self.addons.drop_account_entries();
         self.persist_addons();
+        self.refresh_addon_home_rows();
         self.screen = Screen::Home;
         self.selected_tab = 0;
         self.toast(self.t("Signed out").to_string());
@@ -1229,6 +1310,7 @@ impl App {
                 seeders,
                 size_bytes: size,
                 hdr: quality >= 2160,
+                ..Default::default()
             };
             StreamChoice {
                 label: label.into(),
@@ -1330,6 +1412,7 @@ impl App {
                 ),
             ],
             subs_pending: 0,
+            auto: false,
         });
     }
 
@@ -1341,7 +1424,13 @@ impl App {
                     "movies" => 1,
                     "shows" => 2,
                     "rated" => 3,
-                    _ => return,
+                    _ => match key
+                        .strip_prefix("addon:")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        Some(n) if 4 + n < self.rows.len() => 4 + n,
+                        _ => return,
+                    },
                 };
                 match result {
                     Ok(metas) => {
@@ -1359,6 +1448,9 @@ impl App {
                         } else {
                             self.rows[idx].metas = metas;
                             self.rows[idx].loaded = true;
+                            if idx >= self.card_scales.len() {
+                                self.card_scales.resize_with(idx + 1, Vec::new);
+                            }
                             self.card_scales[idx] =
                                 vec![Spring::new(1.0); self.rows[idx].metas.len()];
                         }
@@ -1415,6 +1507,13 @@ impl App {
                                 // Ranked: direct first, then quality /
                                 // seeders / size (ranking.rs). Test
                                 // sample always last.
+                                let prefs = ranking::Prefs {
+                                    preferred_quality: self.settings.preferred_quality,
+                                    max_size_gb: self.settings.max_size_gb,
+                                };
+                                for c in &mut picker.choices {
+                                    c.score = ranking::score_with(&c.facts, &prefs);
+                                }
                                 picker.choices.sort_by_key(|c| {
                                     (
                                         matches!(c.action, ChoiceAction::Test),
@@ -1489,8 +1588,16 @@ impl App {
                     self.addons_busy = false;
                     match result {
                         Ok(descriptors) => {
-                            self.addons.apply_account_collection(descriptors);
+                            let dropped = self.addons.apply_account_collection(descriptors);
+                            if !dropped.is_empty() {
+                                self.addons_status = Some(format!(
+                                    "{}: {}",
+                                    self.t("Some account addons could not load"),
+                                    dropped.join(" · ")
+                                ));
+                            }
                             self.persist_addons();
+                            self.refresh_addon_home_rows();
                             self.addons_status =
                                 Some(self.t("Addon list synced with your account.").to_string());
                         }
@@ -1549,6 +1656,7 @@ impl App {
                                     self.t("installed on this device. Sign in to sync addons.")
                                 ));
                             }
+                            self.refresh_addon_home_rows();
                             self.addon_url_field.clear();
                         }
                         Err(msg) => {
@@ -1785,6 +1893,18 @@ impl App {
                 }
             },
         }
+        // Auto best-source (0.9.0): once every addon answered, play
+        // the best playable source; manual interaction cancels.
+        let auto_idx = self.picker.as_ref().and_then(|p| {
+            if p.auto && p.pending == 0 {
+                p.best_playable()
+            } else {
+                None
+            }
+        });
+        if let Some(idx) = auto_idx {
+            self.activate_choice(idx);
+        }
     }
 
     pub fn all_catalogs_failed(&self) -> bool {
@@ -1812,11 +1932,13 @@ impl App {
         self.episode_scroll = 0.0;
         self.detail_loading = meta.videos.is_empty();
         if self.detail_loading && !meta.type_.is_empty() {
-            net::fetch_meta(
+            let sources = self.addons.meta_sources(&meta.type_, &meta.id);
+            net::fetch_meta_from(
                 self.client.clone(),
                 self.tx.clone(),
                 meta.type_.clone(),
                 meta.id.clone(),
+                sources,
             );
         }
         self.detail = Some(meta);
@@ -1868,8 +1990,8 @@ impl App {
                         let title = magnet.name.clone().unwrap_or_else(|| {
                             format!("{} {}", self.t("Torrent"), &req.info_hash[..8])
                         });
-                        crate::log_line("deeplink magnet: queued as torrent download");
-                        self.add_torrent_download(title, req);
+                        crate::log_line("deeplink magnet: streaming playback");
+                        self.stream_magnet(title, req);
                     }
                     Err(e) => self.toast(format!("{}: {e}", self.t("Magnet"))),
                 }
@@ -1990,6 +2112,7 @@ impl App {
             );
             subs_pending += 1;
         }
+        let filter_notes = self.addons.filter_notes("stream", &type_, &id);
         self.picker = Some(Picker {
             gen,
             request_id: id,
@@ -2006,11 +2129,12 @@ impl App {
                 embedded_subtitles: Vec::new(),
             }],
             pending,
-            errors: Vec::new(),
+            errors: filter_notes,
             focus: 0,
             scroll: 0,
             subtitles: Vec::new(),
             subs_pending,
+            auto: self.settings.auto_best && !self.fixture,
         });
     }
 
@@ -2029,6 +2153,24 @@ impl App {
             .map(|s| (choice.source.clone(), s.clone()))
             .collect();
         subs.extend(picker.subtitles.iter().cloned());
+        self.fallback_queue = picker
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| *i != idx && matches!(c.action, ChoiceAction::Torrent(_)))
+            .map(|(_, c)| c.clone())
+            .collect();
+        self.fallback_ctx = Some((meta.clone(), episode.clone(), title.clone(), subs.clone()));
+        if matches!(
+            choice.action,
+            ChoiceAction::Torrent(_) | ChoiceAction::Direct(_)
+        ) {
+            self.toast(format!(
+                "★ {}: {}",
+                self.t("Best"),
+                ranking::explain(&choice.facts)
+            ));
+        }
         match choice.action {
             ChoiceAction::Direct(url) => {
                 self.picker = None;
@@ -2184,11 +2326,18 @@ impl App {
         output_dir: Option<std::path::PathBuf>,
         download_id: Option<String>,
     ) {
+        // One shared engine (lazy stream/download sessions inside).
+        static ENGINE: std::sync::OnceLock<Result<std::sync::Arc<TorrentEngine>, String>> =
+            std::sync::OnceLock::new();
+        let shared = ENGINE.get_or_init(|| TorrentEngine::new()).clone();
         std::thread::spawn(move || {
-            let result = TorrentEngine::new().and_then(|engine| {
-                engine
-                    .start(&req, output_dir, false)
-                    .map(|started| crate::torrent::TorrentStartOutcome { engine, started })
+            let result = shared.and_then(|engine| {
+                let started = if output_dir.is_some() {
+                    engine.start_download(&req)
+                } else {
+                    engine.start_stream(&req)
+                }?;
+                Ok(crate::torrent::TorrentStartOutcome { engine, started })
             });
             match download_id {
                 Some(id) => {
@@ -2305,9 +2454,34 @@ impl App {
                 self.toast(self.t("Torrent connected — buffering").to_string());
             }
             Err(e) => {
-                self.toast(format!("{}: {e}", self.t("Torrent failed")));
                 eprintln!("[origin-rust] torrent failed: {e}");
+                if !self.try_next_source() {
+                    self.toast(format!("{}: {e}", self.t("Torrent failed")));
+                }
             }
+        }
+    }
+
+    /// Auto fallback: dead/slow swarm -> next ranked source.
+    fn try_next_source(&mut self) -> bool {
+        if self.fallback_queue.is_empty() {
+            return false;
+        }
+        let next = self.fallback_queue.remove(0);
+        let Some((meta, episode, title, subs)) = self.fallback_ctx.clone() else {
+            return false;
+        };
+        if let ChoiceAction::Torrent(req) = next.action.clone() {
+            self.toast(format!(
+                "{}: {}",
+                self.t("Trying next source"),
+                ranking::explain(&next.facts)
+            ));
+            self.leave_torrent_playback();
+            self.start_torrent_playback(&meta, episode, title, req, next.label.clone(), subs);
+            true
+        } else {
+            false
         }
     }
 
@@ -2355,8 +2529,8 @@ impl App {
             let handle = tp.started.handle.clone();
             let hash = tp.started.info_hash.clone();
             std::thread::spawn(move || {
-                let _ = engine.pause(&handle);
-                let protected: HashSet<String> = [hash].into_iter().collect();
+                let _ = engine.release_stream(&handle, &hash);
+                let protected: HashSet<String> = HashSet::new();
                 let (before, evicted) = engine.enforce_cache(&protected);
                 if evicted > 0 {
                     eprintln!(
@@ -2506,6 +2680,19 @@ impl App {
         self.toast(self.t("Torrent download queued").to_string());
     }
 
+    /// Play a magnet as a progressive stream immediately (0.9.0:
+    /// never a forced download; download is picker D only).
+    fn stream_magnet(&mut self, title: String, req: TorrentRequest) {
+        let meta = Meta {
+            id: req.info_hash.clone(),
+            type_: "movie".into(),
+            name: title.clone(),
+            ..Meta::default()
+        };
+        let label = self.t("Magnet stream").to_string();
+        self.start_torrent_playback(&meta, None, title, req, label, Vec::new());
+    }
+
     fn add_magnet_from_field(&mut self) {
         let text = self.magnet_field.value().trim().to_string();
         if text.is_empty() {
@@ -2518,7 +2705,7 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| format!("{} {}", self.t("Torrent"), &req.info_hash[..8]));
                 self.magnet_field.clear();
-                self.add_torrent_download(title, req);
+                self.stream_magnet(title, req);
             }
             Err(e) => self.toast(format!("{}: {e}", self.t("Magnet"))),
         }
@@ -2533,10 +2720,7 @@ impl App {
             Ok(outcome) => {
                 let crate::torrent::TorrentStartOutcome { engine, started } = outcome;
                 self.engine = Some(engine.clone());
-                let dest = crate::torrent::downloads_dir()
-                    .join(&started.file_name)
-                    .to_string_lossy()
-                    .into_owned();
+                let dest = started.file_path().to_string_lossy().into_owned();
                 if let Some(item) = self.downloads.iter_mut().find(|i| i.id == id) {
                     item.state = DownloadState::Downloading;
                     item.total_bytes = started.file_len;
@@ -2979,10 +3163,10 @@ impl App {
         if self.hover_card.is_none() && self.billboard_since >= 2.5 {
             if let Some(meta) = self.billboard.clone() {
                 let rect = Rect::new(
-                    BILLBOARD.x,
-                    BILLBOARD.y - self.scroll_y.value,
-                    BILLBOARD.w,
-                    BILLBOARD.h,
+                    self.billboard().x,
+                    self.billboard().y - self.scroll_y.value,
+                    self.billboard().w,
+                    self.billboard().h,
                 );
                 if rect.y + rect.h > 0.0 && self.scroll_y.value < 400.0 {
                     self.preview_for_meta(&meta, rect);
@@ -3018,11 +3202,13 @@ impl App {
             }
             None => {
                 if self.preview_requested.insert(meta.id.clone()) && !meta.type_.is_empty() {
-                    net::fetch_preview_meta(
+                    let sources = self.addons.meta_sources(&meta.type_, &meta.id);
+                    net::fetch_preview_meta_from(
                         self.client.clone(),
                         self.tx.clone(),
                         meta.type_.clone(),
                         meta.id.clone(),
+                        sources,
                     );
                 }
             }
@@ -3689,6 +3875,24 @@ impl App {
             }
             9 => self.open_onboarding(Screen::Settings),
             10..=16 => self.integration_action(idx),
+            17 => self.settings.auto_best = !self.settings.auto_best,
+            18 => {
+                self.settings.preferred_quality = match self.settings.preferred_quality {
+                    0 => 2160,
+                    2160 => 1080,
+                    1080 => 720,
+                    _ => 0,
+                };
+            }
+            19 => {
+                self.settings.max_size_gb = match self.settings.max_size_gb {
+                    x if x == 0.0 => 5.0,
+                    x if x == 5.0 => 10.0,
+                    x if x == 10.0 => 20.0,
+                    x if x == 20.0 => 40.0,
+                    _ => 0.0,
+                };
+            }
             _ => {}
         }
         if !self.fixture {
@@ -4319,6 +4523,9 @@ impl App {
             return;
         }
         if self.picker.is_some() {
+            if let Some(p) = &mut self.picker {
+                p.auto = false;
+            }
             match key {
                 Key::Escape => self.picker = None,
                 Key::Up => {
@@ -4343,7 +4550,7 @@ impl App {
                     self.activate_choice(idx);
                 }
                 Key::Char('b') | Key::Char('B') => {
-                    if let Some(idx) = self.picker.as_ref().and_then(|p| p.best_direct()) {
+                    if let Some(idx) = self.picker.as_ref().and_then(|p| p.best_playable()) {
                         self.activate_choice(idx);
                     }
                 }
@@ -4734,7 +4941,7 @@ impl App {
                     self.settings_action(idx);
                 }
                 Key::Left | Key::Right => {
-                    if self.settings_focus >= 10 {
+                    if (10..=16).contains(&self.settings_focus) {
                         // Integration rows (handlers, autostart,
                         // export/import/crash) act on Enter/Space/
                         // click only — a sideways press must never
@@ -4999,7 +5206,9 @@ impl App {
         self.search_submitted = q.clone();
         self.search_loading = true;
         self.search_error = None;
-        net::fetch_search(self.client.clone(), self.tx.clone(), q);
+        let mut sources = self.addons.search_sources();
+        sources.push(net::cinemeta_search_source());
+        net::fetch_search_addons(self.client.clone(), self.tx.clone(), q, sources);
     }
 
     pub fn retry_home(&mut self) {
@@ -5107,7 +5316,7 @@ impl App {
             self.scroll_y_target = (row_y - 170.0).clamp(0.0, self.max_scroll());
             // Keep the focused card inside the visible strip.
             let card_x = MARGIN + col as f32 * (CARD_W + CARD_GAP);
-            let view_w = 1920.0 - MARGIN;
+            let view_w = self.view_w() - MARGIN;
             let cur = self.rows[row].scroll_x_target;
             let mut target = cur;
             if card_x - cur < MARGIN {
@@ -5115,7 +5324,8 @@ impl App {
             } else if card_x + CARD_W - cur > view_w {
                 target = card_x + CARD_W - view_w;
             }
-            let max_x = (MARGIN + self.rows[row].metas.len() as f32 * (CARD_W + CARD_GAP) - 1920.0
+            let max_x = (MARGIN + self.rows[row].metas.len() as f32 * (CARD_W + CARD_GAP)
+                - self.view_w()
                 + MARGIN)
                 .max(0.0);
             self.rows[row].scroll_x_target = target.clamp(0.0, max_x);
@@ -5224,6 +5434,29 @@ impl App {
             self.shortcuts_open = false;
             return;
         }
+        // Update banner click: ✕ dismisses this version, body opens Settings.
+        if let Some(info) = self.update_info.clone().filter(|i| {
+            crate::update::should_prompt(
+                &i.latest,
+                env!("CARGO_PKG_VERSION"),
+                &self.update_prompt_dismissed,
+            )
+        }) {
+            let vw = self.view_w();
+            if y >= 100.0 && y <= 156.0 && x >= vw - 760.0 {
+                if x >= vw - 92.0 {
+                    self.update_prompt_dismissed = info.latest.trim_start_matches('v').to_string();
+                } else {
+                    self.screen = Screen::Settings;
+                    self.settings_focus = 4;
+                    self.settings_scroll_follow();
+                }
+                return;
+            }
+        }
+        if let Some(p) = &mut self.picker {
+            p.auto = false;
+        }
         if let Some(ob) = self.onboarding {
             for (i, rect) in onboarding_button_rects(ob.step).iter().enumerate() {
                 if rect.contains(x, y) {
@@ -5262,7 +5495,7 @@ impl App {
         }
         if self.picker.is_some() {
             // Best-pick pill
-            if let Some(idx) = self.picker.as_ref().and_then(|p| p.best_direct()) {
+            if let Some(idx) = self.picker.as_ref().and_then(|p| p.best_playable()) {
                 if best_pick_rect().contains(x, y) {
                     self.activate_choice(idx);
                     return;
@@ -5344,7 +5577,8 @@ impl App {
                         return;
                     }
                 }
-                if !self.signed_in() && Rect::new(760.0, 640.0, 400.0, 76.0).contains(x, y) {
+                if !self.signed_in() && Rect::new(self.cx(400.0), 640.0, 400.0, 76.0).contains(x, y)
+                {
                     self.screen = Screen::SignIn;
                 }
             }
@@ -5402,7 +5636,7 @@ impl App {
                         return;
                     }
                 }
-                if Rect::new(560.0, 150.0, 800.0, 84.0).contains(x, y) {
+                if Rect::new(self.cx(800.0), 150.0, 800.0, 84.0).contains(x, y) {
                     self.submit_search();
                 }
             }
@@ -5538,7 +5772,8 @@ impl App {
                 }
             }
             Screen::Home => {
-                if self.all_catalogs_failed() && Rect::new(760.0, 640.0, 400.0, 76.0).contains(x, y)
+                if self.all_catalogs_failed()
+                    && Rect::new(self.cx(400.0), 640.0, 400.0, 76.0).contains(x, y)
                 {
                     self.retry_home();
                     return;
@@ -5778,10 +6013,10 @@ impl App {
     }
 
     fn pill_rects(&self) -> (Rect, Rect) {
-        let y = BILLBOARD.y + BILLBOARD.h - 92.0 - self.scroll_y.value;
+        let y = self.billboard().y + self.billboard().h - 92.0 - self.scroll_y.value;
         (
-            Rect::new(BILLBOARD.x + 48.0, y, 178.0, 64.0),
-            Rect::new(BILLBOARD.x + 48.0 + 194.0, y, 272.0, 64.0),
+            Rect::new(MARGIN + 48.0, y, 178.0, 64.0),
+            Rect::new(MARGIN + 48.0 + 194.0, y, 272.0, 64.0),
         )
     }
 
@@ -5805,7 +6040,7 @@ impl App {
                 .map(|tab| renderer.text_width(self.t(tab), size, FontWeight::Medium) + 52.0)
                 .sum::<f32>()
                 + 64.0;
-            if total <= 1920.0 - 300.0 {
+            if total <= self.view_w() - 300.0 {
                 return size;
             }
         }
@@ -5821,7 +6056,7 @@ impl App {
             widths.push(w);
             total += w + 14.0;
         }
-        let mut x = (1920.0 - total) / 2.0 + 64.0;
+        let mut x = (self.view_w() - total) / 2.0 + 64.0;
         let mut rects = Vec::new();
         for w in widths {
             rects.push(Rect::new(x, 26.0, w, 60.0));
@@ -5920,6 +6155,22 @@ impl App {
                     );
                 }
             }
+        }
+        // Dead-swarm fallback (pending metadata or no bytes).
+        let dead = if let Some(pend) = &self.torrent_pending {
+            ranking::should_fallback(pend.started_at.elapsed().as_secs_f32(), None, 0, false)
+        } else if let Some(tp) = &self.torrent_playback {
+            ranking::should_fallback(
+                tp.play_clock,
+                Some(tp.stats.peers_seeders as u64),
+                tp.stats.file_progress_bytes,
+                tp.first_frame_secs.is_some(),
+            )
+        } else {
+            false
+        };
+        if dead && !self.fallback_queue.is_empty() {
+            self.try_next_source();
         }
         match self.screen {
             Screen::Home => {
@@ -6031,7 +6282,7 @@ impl App {
         if self.fixture {
             let label = "MOCK DATA — screenshot fixture";
             let w = renderer.text_width(label, 22.0, FontWeight::SemiBold) + 44.0;
-            let rect = Rect::new(1920.0 - w - 32.0, 1004.0, w, 48.0);
+            let rect = Rect::new(self.view_w() - w - 32.0, 1004.0, w, 48.0);
             renderer.glass(rect, 24.0, Color::rgba(120, 60, 10, 190));
             renderer.text(
                 label,
@@ -6043,11 +6294,12 @@ impl App {
                 None,
             );
         }
+        let vw = self.view_w();
         if let Some((msg, ttl)) = &mut self.toast {
             *ttl -= dt;
             let msg = renderer.ellipsize(&msg, 27.0, FontWeight::Medium, 1700.0);
             let w = renderer.text_width(&msg, 27.0, FontWeight::Medium) + 72.0;
-            let rect = Rect::new((1920.0 - w) / 2.0, 968.0, w, 64.0);
+            let rect = Rect::new((vw - w) / 2.0, 968.0, w, 64.0);
             renderer.glass(rect, 32.0, Color::rgba(20, 20, 26, 150));
             renderer.text(
                 &msg,
@@ -6062,6 +6314,41 @@ impl App {
                 self.toast = None;
             }
         }
+        // Update prompt banner (liquid glass, dismissible, never forced).
+        if let Some(info) = self.update_info.clone().filter(|i| {
+            crate::update::should_prompt(
+                &i.latest,
+                env!("CARGO_PKG_VERSION"),
+                &self.update_prompt_dismissed,
+            )
+        }) {
+            let label = format!(
+                "⬆ Origin {} {}",
+                info.latest,
+                self.t("available — Settings to update")
+            );
+            let w = renderer.text_width(&label, 25.0, FontWeight::SemiBold) + 110.0;
+            let rect = Rect::new(vw - w - 32.0, 100.0, w, 56.0);
+            renderer.glass(rect, 28.0, Color::rgba(74, 222, 128, 205));
+            renderer.text(
+                &label,
+                rect.x + 28.0,
+                rect.y + 15.0,
+                25.0,
+                FontWeight::SemiBold,
+                Color::rgb(12, 20, 14),
+                None,
+            );
+            renderer.text(
+                "✕",
+                rect.x + rect.w - 48.0,
+                rect.y + 14.0,
+                25.0,
+                FontWeight::Bold,
+                Color::rgb(12, 20, 14),
+                None,
+            );
+        }
         renderer.flush();
     }
 
@@ -6073,7 +6360,11 @@ impl App {
 
     fn draw_onboarding(&mut self, r: &mut Renderer) {
         let Some(ob) = self.onboarding else { return };
-        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.55));
+        r.rect(
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
+            0.0,
+            BLACK.alpha(0.55),
+        );
         let panel = onboarding_panel_rect();
         r.glass(panel, 36.0, Color::rgba(16, 16, 22, 190));
         // step label + progress dots
@@ -6311,8 +6602,12 @@ impl App {
     }
 
     fn draw_shortcuts(&mut self, r: &mut Renderer) {
-        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.55));
-        let panel = Rect::new(210.0, 60.0, 1500.0, 960.0);
+        r.rect(
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
+            0.0,
+            BLACK.alpha(0.55),
+        );
+        let panel = Rect::new(self.cx(1500.0), 60.0, 1500.0, 960.0);
         r.glass(panel, 32.0, Color::rgba(16, 16, 22, 192));
         r.text(
             self.t("Keyboard shortcuts"),
@@ -6965,7 +7260,7 @@ impl App {
     }
 
     fn draw_watch_glass(&mut self, r: &mut Renderer, dt: f32) {
-        let panel = Rect::new(460.0, 180.0, 1000.0, 720.0);
+        let panel = Rect::new(self.cx(1000.0), 180.0, 1000.0, 720.0);
         r.glass(panel, 36.0, Color::rgba(16, 16, 22, 168));
         r.text(
             self.t("Watch Together"),
@@ -7229,6 +7524,21 @@ impl App {
             ),
             (self.t("Import settings").to_string(), import_value),
             (
+                self.t("Auto best source").to_string(),
+                format!("{} · {}", if self.settings.auto_best { self.t("On") } else { self.t("Off") },
+                    self.t("Play ranks every source and streams the best; any key opens manual choice")),
+            ),
+            (
+                self.t("Preferred quality").to_string(),
+                if self.settings.preferred_quality == 0 { self.t("Auto (best available)").to_string() }
+                else { format!("{}p", self.settings.preferred_quality) },
+            ),
+            (
+                self.t("Max stream size").to_string(),
+                if self.settings.max_size_gb == 0.0 { self.t("No limit").to_string() }
+                else { format!("{:.0} GB", self.settings.max_size_gb) },
+            ),
+            (
                 self.t("Crash report bundle").to_string(),
                 self.t(
                     "Enter creates a local support folder in your download folder — nothing is uploaded",
@@ -7273,7 +7583,7 @@ impl App {
             }
         }
         // scrollbar for the row list
-        let track = Rect::new(1612.0, 196.0, 7.0, 656.0);
+        let track = Rect::new(self.cx(1200.0) + 1252.0, 196.0, 7.0, 656.0);
         r.rect(track, 3.5, WHITE.alpha(0.18));
         let thumb_h = track.h * SETTINGS_VISIBLE as f32 / SETTINGS_ROWS as f32;
         let thumb_y = track.y
@@ -7330,7 +7640,7 @@ impl App {
 
     fn draw_backdrop(&mut self, r: &mut Renderer) {
         r.gradient_v(
-            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
             0.0,
             Color::rgb(23, 23, 28),
             Color::rgb(13, 13, 15),
@@ -7339,10 +7649,10 @@ impl App {
         if let Some(meta) = self.billboard.clone() {
             self.ensure_image(r, &meta.background, 1600);
             if let Some(bg) = &meta.background {
-                r.image_cover(bg, Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, 0.35);
+                r.image_cover(bg, Rect::new(0.0, 0.0, self.view_w(), 1080.0), 0.0, 0.35);
             }
             r.gradient_v(
-                Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                Rect::new(0.0, 0.0, self.view_w(), 1080.0),
                 0.0,
                 BLACK.alpha(0.35),
                 BLACK.alpha(0.78),
@@ -7514,7 +7824,7 @@ impl App {
     }
 
     fn draw_account_glass(&mut self, r: &mut Renderer, dt: f32) {
-        let panel = Rect::new(460.0, 140.0, 1000.0, 800.0);
+        let panel = Rect::new(self.cx(1000.0), 140.0, 1000.0, 800.0);
         r.glass(panel, 36.0, Color::rgba(16, 16, 22, 168));
         // avatar disc with initial
         let (email, initial) = match &self.user {
@@ -7652,7 +7962,7 @@ impl App {
 
     fn draw_mylist_scene(&mut self, r: &mut Renderer) {
         r.gradient_v(
-            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
             0.0,
             Color::rgb(23, 23, 28),
             Color::rgb(13, 13, 15),
@@ -7799,7 +8109,7 @@ impl App {
             }
         }
         if self.library.my_list().is_empty() && !self.signed_in() {
-            let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
+            let rect = Rect::new(self.cx(400.0), 640.0, 400.0, 76.0);
             r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
             let w = r.text_width(self.t("Sign in"), 30.0, FontWeight::SemiBold);
             r.text(
@@ -8163,14 +8473,14 @@ impl App {
             r,
             magnet_field_rect(),
             &field,
-            self.t("Paste a magnet link…"),
+            self.t("Paste a magnet link to stream…"),
             true,
         );
         let btn = magnet_add_button_rect();
         r.glass(btn, 36.0, Color::rgba(74, 222, 128, 215));
-        let w = r.text_width(self.t("Add magnet"), 29.0, FontWeight::SemiBold);
+        let w = r.text_width(self.t("Stream magnet"), 29.0, FontWeight::SemiBold);
         r.text(
-            self.t("Add magnet"),
+            self.t("Stream magnet"),
             btn.x + (btn.w - w) / 2.0,
             btn.y + 21.0,
             29.0,
@@ -8191,8 +8501,12 @@ impl App {
     }
 
     fn draw_cast_overlay(&mut self, r: &mut Renderer) {
-        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
-        let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
+        r.rect(
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
+            0.0,
+            BLACK.alpha(0.45),
+        );
+        let panel = Rect::new(self.cx(800.0), 220.0, 800.0, 640.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
         r.text(
             self.t("Cast · DLNA"),
@@ -8282,7 +8596,7 @@ impl App {
         if stats.is_none() && pending_secs.is_none() {
             return;
         }
-        let card = Rect::new(510.0, 612.0, 900.0, 176.0);
+        let card = Rect::new(self.cx(900.0), 612.0, 900.0, 176.0);
         r.glass(card, 26.0, Color::rgba(16, 16, 22, 168));
         if let Some(secs) = pending_secs {
             r.text(
@@ -8335,8 +8649,21 @@ impl App {
             WHITE,
             None,
         );
+        let cache_line = self
+            .torrent_playback
+            .as_ref()
+            .map(|tp| {
+                let (cached, total, cap) = tp.engine.cache_usage(&tp.started.handle);
+                format!(
+                    " · {} {} / {}",
+                    self.t("Cached"),
+                    crate::torrent::format_bytes(cached),
+                    crate::torrent::format_bytes(cap.max(total))
+                )
+            })
+            .unwrap_or_default();
         let line = format!(
-            "{} {} ({} {}) · ↓ {} · ↑ {} · {} / {}",
+            "{} {} ({} {}) · ↓ {} · ↑ {} · {} / {}{cache_line}",
             stats.peers_live,
             self.t("peers"),
             stats.peers_seeders,
@@ -8424,8 +8751,12 @@ impl App {
     }
 
     fn draw_subs_overlay(&mut self, r: &mut Renderer) {
-        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
-        let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
+        r.rect(
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
+            0.0,
+            BLACK.alpha(0.45),
+        );
+        let panel = Rect::new(self.cx(800.0), 220.0, 800.0, 640.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
         r.text(
             self.t("Subtitles"),
@@ -8478,7 +8809,7 @@ impl App {
 
     fn draw_search_scene(&mut self, r: &mut Renderer) {
         r.gradient_v(
-            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
             0.0,
             Color::rgb(23, 23, 28),
             Color::rgb(13, 13, 15),
@@ -8590,7 +8921,7 @@ impl App {
             }
         }
         // search field: liquid glass pill with query + caret
-        let field = Rect::new(560.0, 150.0, 800.0, 84.0);
+        let field = Rect::new(self.cx(800.0), 150.0, 800.0, 84.0);
         r.glass(field, 42.0, Color::rgba(255, 255, 255, 30));
         let shown = if self.search_query.is_empty() {
             self.t("Search movies and shows…").to_string()
@@ -8636,11 +8967,15 @@ impl App {
         let choices = picker.choices.clone();
         let focus = picker.focus;
         let scroll = picker.scroll;
-        let best = picker.best_direct();
+        let best = picker.best_playable();
         let subs_count = picker.subtitles.len();
         // dim backdrop (scene already composited; glass samples it)
-        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
-        let panel = Rect::new(360.0, 110.0, 1200.0, 860.0);
+        r.rect(
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
+            0.0,
+            BLACK.alpha(0.45),
+        );
+        let panel = picker_panel_rect();
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 170));
         r.text(
             self.t("Choose a stream"),
@@ -8834,7 +9169,7 @@ impl App {
     fn draw_top_bar_scene(&mut self, r: &mut Renderer, over_image: bool) {
         if over_image {
             r.gradient_v(
-                Rect::new(0.0, 0.0, 1920.0, 170.0),
+                Rect::new(0.0, 0.0, self.view_w(), 170.0),
                 0.0,
                 BLACK.alpha(0.55),
                 BLACK.alpha(0.0),
@@ -8909,13 +9244,8 @@ impl App {
     fn draw_top_bar_glass(&mut self, r: &mut Renderer, dt: f32) {
         let rects = self.tab_rects(r);
         self.cached_tab_rects = rects.clone();
-        // search: glass circle button
+        // search: plain icon like stremio-origin reference (parity)
         let sx = rects[0].x - 52.0;
-        r.glass(
-            Rect::new(sx - 26.0, 28.0, 52.0, 52.0),
-            26.0,
-            Color::rgba(255, 255, 255, 26),
-        );
         r.ring(sx - 2.0, 52.0, 10.0, 3.2, WHITE.alpha(0.95));
         r.line(sx + 6.0, 60.0, sx + 13.0, 67.0, 3.4, WHITE.alpha(0.95));
 
@@ -8934,7 +9264,7 @@ impl App {
             self.tab_pill_w.value,
             target.h,
         );
-        r.glass(pill, 30.0, Color::rgba(255, 255, 255, 44));
+        r.rect(pill, 30.0, Color::rgba(255, 255, 255, 42)); // flat grey pill, reference parity
 
         for (i, (tab, rect)) in TABS.iter().zip(rects.iter()).enumerate() {
             if i != self.selected_tab && rect.contains(self.mouse.0, self.mouse.1) {
@@ -8959,7 +9289,7 @@ impl App {
         // subtle ambient gradient so the glass top bar has something to
         // refract even above the billboard
         r.gradient_v(
-            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(0.0, 0.0, self.view_w(), 1080.0),
             0.0,
             Color::rgb(23, 23, 28),
             Color::rgb(13, 13, 15),
@@ -8971,7 +9301,7 @@ impl App {
 
     fn draw_home_glass(&mut self, r: &mut Renderer, dt: f32) {
         if self.all_catalogs_failed() && self.scroll_y.value < 700.0 {
-            let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
+            let rect = Rect::new(self.cx(400.0), 640.0, 400.0, 76.0);
             r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
             let w = r.text_width(self.t("Retry"), 30.0, FontWeight::SemiBold);
             r.text(
@@ -9023,10 +9353,10 @@ impl App {
 
     fn draw_billboard(&mut self, r: &mut Renderer) {
         let bb = Rect::new(
-            BILLBOARD.x,
-            BILLBOARD.y - self.scroll_y.value,
-            BILLBOARD.w,
-            BILLBOARD.h,
+            self.billboard().x,
+            self.billboard().y - self.scroll_y.value,
+            self.billboard().w,
+            self.billboard().h,
         );
         if bb.y + bb.h < 0.0 {
             return;
@@ -9344,7 +9674,7 @@ impl App {
         self.ensure_image(r, &meta.background, 1600);
         self.ensure_image(r, &meta.logo, 900);
         self.ensure_image(r, &meta.poster, 540);
-        let full = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let full = Rect::new(0.0, 0.0, self.view_w(), 1080.0);
         r.rect(full, 0.0, Color::rgb(24, 24, 28));
         if let Some(bg) = &meta.background {
             r.image_cover(bg, full, 0.0, 1.0);
@@ -9356,7 +9686,7 @@ impl App {
             BLACK.alpha(0.0),
         );
         r.gradient_v(
-            Rect::new(0.0, 560.0, 1920.0, 520.0),
+            Rect::new(0.0, 560.0, self.view_w(), 520.0),
             0.0,
             BLACK.alpha(0.0),
             BLACK.alpha(0.78),
@@ -9364,7 +9694,7 @@ impl App {
 
         // poster card, right
         if let Some(poster) = &meta.poster {
-            let rect = Rect::new(1528.0, 168.0, 320.0, 480.0);
+            let rect = Rect::new(self.view_w() - 392.0, 168.0, 320.0, 480.0);
             r.shadow(rect, 20.0, 48.0, BLACK.alpha(0.65));
             r.rect(rect, 20.0, Color::rgb(30, 30, 36));
             r.image_cover(poster, rect, 20.0, 1.0);
@@ -9539,7 +9869,7 @@ impl App {
         if self.detail.is_none() {
             self.draw_empty_card(
                 r,
-                Rect::new(460.0, 340.0, 1000.0, 320.0),
+                Rect::new(self.cx(1000.0), 340.0, 1000.0, 320.0),
                 self.t("No title selected"),
                 self.t("Pick a title from Home, Search or My List to see its details."),
                 Some(self.t("Esc back")),
@@ -9670,7 +10000,7 @@ impl App {
         if self.player.is_none() {
             // No libmpv: show the backdrop dimmed + an honest explanation.
             self.ensure_image(r, &self.player_backdrop.clone(), 1600);
-            let full = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+            let full = Rect::new(0.0, 0.0, self.view_w(), 1080.0);
             r.rect(full, 0.0, Color::rgb(20, 20, 24));
             if let Some(bg) = &self.player_backdrop.clone() {
                 r.image_cover(bg, full, 0.0, 0.45);
@@ -9678,13 +10008,13 @@ impl App {
         }
         // top + bottom gradients (in the scene, so glass blurs them too)
         r.gradient_v(
-            Rect::new(0.0, 0.0, 1920.0, 190.0),
+            Rect::new(0.0, 0.0, self.view_w(), 190.0),
             0.0,
             BLACK.alpha(0.62),
             BLACK.alpha(0.0),
         );
         r.gradient_v(
-            Rect::new(0.0, 800.0, 1920.0, 280.0),
+            Rect::new(0.0, 800.0, self.view_w(), 280.0),
             0.0,
             BLACK.alpha(0.0),
             BLACK.alpha(0.55),
@@ -9702,7 +10032,7 @@ impl App {
             return;
         }
         if self.player.is_none() && !(self.fixture && self.torrent_mock_stats.is_some()) {
-            let card = Rect::new(560.0, 380.0, 800.0, 320.0);
+            let card = Rect::new(self.cx(800.0), 380.0, 800.0, 320.0);
             r.glass(card, 24.0, Color::rgba(24, 24, 30, 120));
             r.text(
                 self.t("Playback engine not available"),
@@ -9742,7 +10072,7 @@ impl App {
             // black screen with only chrome.
             self.draw_empty_card(
                 r,
-                Rect::new(560.0, 380.0, 800.0, 300.0),
+                Rect::new(self.cx(800.0), 380.0, 800.0, 300.0),
                 self.t("Loading stream…"),
                 self.t(
                     "Waiting for the first frame. Torrent streams can take a while to find peers.",
@@ -9786,7 +10116,7 @@ impl App {
                 let ang = i as f32 * std::f32::consts::PI / 4.0;
                 let phase = ((self.time * 1.6 - i as f32 / 8.0) % 1.0 + 1.0) % 1.0;
                 r.circle(
-                    960.0 + 34.0 * ang.cos(),
+                    self.view_w() / 2.0 + 34.0 * ang.cos(),
                     540.0 + 34.0 * ang.sin(),
                     7.0,
                     WHITE.alpha(0.15 + 0.85 * (1.0 - phase)),
@@ -9801,7 +10131,7 @@ impl App {
             let w = r.text_width(&pct, 27.0, FontWeight::SemiBold);
             r.text(
                 &pct,
-                960.0 - w / 2.0,
+                self.view_w() / 2.0 - w / 2.0,
                 606.0,
                 27.0,
                 FontWeight::SemiBold,
@@ -9810,7 +10140,7 @@ impl App {
             );
         } else if paused && self.player.is_some() {
             r.glass(
-                Rect::new(960.0 - 62.0, 540.0 - 62.0, 124.0, 124.0),
+                Rect::new(self.view_w() / 2.0 - 62.0, 540.0 - 62.0, 124.0, 124.0),
                 62.0,
                 Color::rgba(255, 255, 255, 30),
             );
@@ -9859,7 +10189,7 @@ impl App {
                 let hfrac = ((self.mouse.0 - bar.x) / bar.w).clamp(0.0, 1.0);
                 let label = crate::player::format_time(hfrac as f64 * dur);
                 let lw = r.text_width(&label, 24.0, FontWeight::SemiBold);
-                let bx = (self.mouse.0 - lw / 2.0 - 18.0).clamp(48.0, 1920.0 - lw - 84.0);
+                let bx = (self.mouse.0 - lw / 2.0 - 18.0).clamp(48.0, self.view_w() - lw - 84.0);
                 let bubble = Rect::new(bx, bar.y - 72.0, lw + 36.0, 48.0);
                 r.glass(bubble, 20.0, Color::rgba(16, 16, 22, 180));
                 r.text(
@@ -10007,7 +10337,7 @@ impl App {
         let hw = r.text_width(hint, 24.0, FontWeight::Regular);
         r.text(
             hint,
-            1920.0 - 72.0 - hw,
+            self.view_w() - 72.0 - hw,
             cy - 15.0,
             24.0,
             FontWeight::Regular,
@@ -10214,7 +10544,7 @@ const SHORTCUTS_RIGHT: &[(&str, &str)] = &[
 
 fn shortcuts_max_scroll(text_scale: f32) -> usize {
     let pitch = 24.5 * text_scale;
-    let visible = ((960.0 - 124.0 - 44.0) / pitch).floor() as usize;
+    let visible = ((lw() / 2.0 - 124.0 - 44.0) / pitch).floor() as usize;
     SHORTCUTS_LEFT
         .len()
         .max(SHORTCUTS_RIGHT.len())
@@ -10222,13 +10552,18 @@ fn shortcuts_max_scroll(text_scale: f32) -> usize {
 }
 
 fn settings_row_rect(i: usize) -> Rect {
-    Rect::new(360.0, 196.0 + i as f32 * 112.0, 1200.0, 96.0)
+    Rect::new(
+        (lw() - 1200.0) / 2.0,
+        196.0 + i as f32 * 112.0,
+        1200.0,
+        96.0,
+    )
 }
 fn watch_button_rect() -> Rect {
-    Rect::new(610.0, 836.0, 160.0, 60.0)
+    Rect::new(lw() / 2.0 - 350.0, 836.0, 160.0, 60.0)
 }
 fn pip_button_rect() -> Rect {
-    Rect::new(430.0, 836.0, 160.0, 60.0)
+    Rect::new(lw() / 2.0 - 530.0, 836.0, 160.0, 60.0)
 }
 
 fn search_card_rect(i: usize) -> Rect {
@@ -10246,40 +10581,46 @@ fn episode_row_rect(i: usize, scroll: f32) -> Rect {
     Rect::new(72.0, 656.0 + i as f32 * 72.0 - scroll, 1240.0, 62.0)
 }
 
+fn picker_panel_rect() -> Rect {
+    let w = 1200.0f32.min(lw() - 96.0);
+    Rect::new((lw() - w) / 2.0, 110.0, w, 860.0)
+}
 fn picker_row_rect(vis: usize) -> Rect {
-    Rect::new(408.0, 316.0 + vis as f32 * 84.0, 1104.0, 76.0)
+    let p = picker_panel_rect();
+    Rect::new(p.x + 48.0, 316.0 + vis as f32 * 84.0, p.w - 96.0, 76.0)
 }
 
 fn best_pick_rect() -> Rect {
-    Rect::new(408.0, 232.0, 1104.0, 60.0)
+    let p = picker_panel_rect();
+    Rect::new(p.x + 48.0, 232.0, p.w - 96.0, 60.0)
 }
 
 fn signin_email_rect() -> Rect {
-    Rect::new(584.0, 452.0, 752.0, 76.0)
+    Rect::new((lw() - 752.0) / 2.0, 452.0, 752.0, 76.0)
 }
 fn signin_password_rect() -> Rect {
-    Rect::new(584.0, 552.0, 752.0, 76.0)
+    Rect::new((lw() - 752.0) / 2.0, 552.0, 752.0, 76.0)
 }
 fn signin_button_rect() -> Rect {
-    Rect::new(584.0, 664.0, 752.0, 76.0)
+    Rect::new((lw() - 752.0) / 2.0, 664.0, 752.0, 76.0)
 }
 
 fn account_row_rect(i: usize) -> Rect {
-    Rect::new(524.0, 332.0 + i as f32 * 86.0, 872.0, 76.0)
+    Rect::new((lw() - 872.0) / 2.0, 332.0 + i as f32 * 86.0, 872.0, 76.0)
 }
 
 fn addon_row_rect(vis: usize) -> Rect {
-    Rect::new(MARGIN, 252.0 + vis as f32 * 112.0, 1824.0, 100.0)
+    Rect::new(MARGIN, 252.0 + vis as f32 * 112.0, lw() - 96.0, 100.0)
 }
 fn addon_remove_rect(vis: usize) -> Rect {
     let row = addon_row_rect(vis);
     Rect::new(row.x + row.w - 196.0, row.y + 22.0, 160.0, 56.0)
 }
 fn addon_url_rect() -> Rect {
-    Rect::new(MARGIN, 852.0, 1460.0, 72.0)
+    Rect::new(MARGIN, 852.0, lw() - 460.0, 72.0)
 }
 fn addon_install_button_rect() -> Rect {
-    Rect::new(1540.0, 852.0, 332.0, 72.0)
+    Rect::new(lw() - 380.0, 852.0, 332.0, 72.0)
 }
 
 fn detail_action_rect(i: usize) -> Rect {
@@ -10290,13 +10631,13 @@ fn detail_action_rect(i: usize) -> Rect {
 }
 
 fn next_episode_rect() -> Rect {
-    Rect::new(1330.0, 836.0, 540.0, 60.0)
+    Rect::new(lw() - 590.0, 836.0, 540.0, 60.0)
 }
 fn subs_button_rect() -> Rect {
-    Rect::new(1150.0, 836.0, 160.0, 60.0)
+    Rect::new(lw() - 770.0, 836.0, 160.0, 60.0)
 }
 fn download_row_rect(vis: usize) -> Rect {
-    Rect::new(MARGIN, 252.0 + vis as f32 * 112.0, 1824.0, 100.0)
+    Rect::new(MARGIN, 252.0 + vis as f32 * 112.0, lw() - 96.0, 100.0)
 }
 fn download_action_rect(vis: usize) -> Rect {
     let row = download_row_rect(vis);
@@ -10307,22 +10648,22 @@ fn download_delete_rect(vis: usize) -> Rect {
     Rect::new(row.x + row.w - 210.0, row.y + 22.0, 160.0, 56.0)
 }
 fn magnet_field_rect() -> Rect {
-    Rect::new(MARGIN, 852.0, 1460.0, 72.0)
+    Rect::new(MARGIN, 852.0, lw() - 460.0, 72.0)
 }
 fn magnet_add_button_rect() -> Rect {
-    Rect::new(1540.0, 852.0, 332.0, 72.0)
+    Rect::new(lw() - 380.0, 852.0, 332.0, 72.0)
 }
 fn cast_row_rect(i: usize) -> Rect {
-    Rect::new(608.0, 352.0 + i as f32 * 64.0, 704.0, 56.0)
+    Rect::new((lw() - 704.0) / 2.0, 352.0 + i as f32 * 64.0, 704.0, 56.0)
 }
 fn cast_button_rect() -> Rect {
-    Rect::new(970.0, 836.0, 160.0, 60.0)
+    Rect::new(lw() / 2.0 + 10.0, 836.0, 160.0, 60.0)
 }
 fn downloads_button_rect() -> Rect {
-    Rect::new(790.0, 836.0, 160.0, 60.0)
+    Rect::new(lw() / 2.0 - 170.0, 836.0, 160.0, 60.0)
 }
 fn subs_row_rect(i: usize) -> Rect {
-    Rect::new(608.0, 352.0 + i as f32 * 64.0, 704.0, 56.0)
+    Rect::new((lw() - 704.0) / 2.0, 352.0 + i as f32 * 64.0, 704.0, 56.0)
 }
 
 fn choice_from(source: &str, st: &Stream) -> Option<StreamChoice> {
@@ -10589,7 +10930,7 @@ mod onboarding_shortcuts_tests {
 
     #[test]
     fn settings_rows_cover_accessibility() {
-        assert_eq!(SETTINGS_ROWS, 17);
+        assert_eq!(SETTINGS_ROWS, 20);
         assert_eq!(SETTINGS_VISIBLE, 6);
         // Last visible window ends exactly at the last row.
         assert_eq!(

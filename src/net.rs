@@ -382,31 +382,172 @@ fn pct(s: &str) -> String {
     out
 }
 
-/// Search Cinemeta movies + series, merged, movies first by relevance
-/// order preserved per type.
-pub fn fetch_search(client: reqwest::blocking::Client, tx: Sender<NetEvent>, query: String) {
-    std::thread::spawn(move || {
-        let mut metas = Vec::new();
-        let mut last_err: Option<String> = None;
-        for type_ in ["movie", "series"] {
-            let url = addon::catalog_url(
-                CINEMETA,
-                type_,
-                "top",
-                Some(&format!("search={}", pct(&query))),
-            );
-            match get_text(&client, &url)
-                .and_then(|t| addon::CatalogResponse::parse(&t).map_err(|e| e.to_string()))
-            {
-                Ok(resp) => metas.extend(resp.metas),
-                Err(e) => last_err = Some(e),
+/// Cinemeta as a search source (movie + series `top` catalogs).
+/// Callers pass this alongside `Addons::search_sources()` so search
+/// works signed-out too; if Cinemeta is also in the account
+/// collection the duplicate catalogs are de-duped, never queried
+/// twice.
+pub fn cinemeta_search_source() -> addons::SearchSource {
+    let catalog = |type_: &str| addon::CatalogDef {
+        id: "top".to_string(),
+        type_: type_.to_string(),
+        name: "Popular".to_string(),
+        extra: vec![addon::CatalogExtra {
+            name: "search".to_string(),
+            options: Vec::new(),
+            is_required: false,
+        }],
+        extra_supported: Vec::new(),
+    };
+    addons::SearchSource {
+        base: CINEMETA.to_string(),
+        name: "Cinemeta".to_string(),
+        catalogs: vec![catalog("movie"), catalog("series")],
+    }
+}
+
+/// Cinemeta as a meta source (the universal fallback).
+pub fn cinemeta_meta_source() -> addons::MetaSource {
+    addons::MetaSource {
+        base: CINEMETA.to_string(),
+        name: "Cinemeta".to_string(),
+    }
+}
+
+/// Merge ordered search batches, de-duping by (type, id); first
+/// occurrence wins, so earlier sources keep their ranking.
+fn merge_search_batches(batches: Vec<Vec<addon::Meta>>) -> Vec<addon::Meta> {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for batch in batches {
+        for meta in batch {
+            if seen.insert((meta.type_.clone(), meta.id.clone())) {
+                out.push(meta);
             }
         }
-        let result = if metas.is_empty() {
-            match last_err {
-                Some(e) => Err(e),
-                None => Ok(metas),
+    }
+    out
+}
+
+/// Search every searchable catalog of every given addon, in
+/// parallel (one thread per catalog, 8s per request, 10s overall
+/// deadline), merged in source order and de-duped by (type, id).
+/// A broken/slow addon is skipped and named in the returned notes
+/// (addon name + friendly error, never its URL); it never fails the
+/// whole search. Caps: 40 catalogs queried, 100 metas per catalog.
+pub fn search_addons_blocking(
+    client: &reqwest::blocking::Client,
+    query: &str,
+    sources: &[addons::SearchSource],
+) -> (Vec<addon::Meta>, Vec<String>) {
+    // Build jobs in source order, de-duped by (base, type, catalog)
+    // so Cinemeta passed twice (account + caller) queries once.
+    struct Job {
+        order: usize,
+        name: String,
+        type_: String,
+        url: String,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    for source in sources {
+        for catalog in &source.catalogs {
+            if jobs.len() >= 40 {
+                break;
             }
+            let key = (
+                source.base.clone(),
+                catalog.type_.clone(),
+                catalog.id.clone(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            jobs.push(Job {
+                order: jobs.len(),
+                name: source.name.clone(),
+                type_: catalog.type_.clone(),
+                url: addon::catalog_url(
+                    &source.base,
+                    &catalog.type_,
+                    &catalog.id,
+                    Some(&format!("search={}", pct(query))),
+                ),
+            });
+        }
+    }
+    if jobs.is_empty() {
+        return (Vec::new(), vec!["no addon can search".to_string()]);
+    }
+
+    let (job_tx, job_rx) =
+        std::sync::mpsc::channel::<(usize, String, Result<Vec<addon::Meta>, String>)>();
+    for job in jobs {
+        let client = client.clone();
+        let job_tx = job_tx.clone();
+        std::thread::spawn(move || {
+            let result = get_text_timeout(&client, &job.url, Duration::from_secs(8))
+                .and_then(|t| {
+                    addon::CatalogResponse::parse(&t)
+                        .map(|r| r.metas)
+                        .map_err(|_| "unreadable answer".to_string())
+                })
+                .map(|mut metas| {
+                    metas.truncate(100);
+                    for meta in &mut metas {
+                        if meta.type_.trim().is_empty() {
+                            meta.type_ = job.type_.clone();
+                        }
+                    }
+                    metas
+                });
+            let _ = job_tx.send((job.order, job.name, result));
+        });
+    }
+    drop(job_tx);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut batches: Vec<(usize, Vec<addon::Meta>)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match job_rx.recv_timeout(remaining) {
+            Ok((order, _name, Ok(metas))) => batches.push((order, metas)),
+            Ok((_order, name, Err(e))) => {
+                let note = format!("{name}: {e}");
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            Err(_) => break, // deadline or all workers done
+        }
+    }
+    batches.sort_by_key(|(order, _)| *order);
+    let metas = merge_search_batches(batches.into_iter().map(|(_, m)| m).collect());
+    (metas, notes)
+}
+
+/// Search all given addon sources (see `search_addons_blocking`).
+/// Sends the usual `NetEvent::Search`; Err only when nothing came
+/// back and at least one addon failed (notes joined). Partial
+/// failures are logged by addon name, never by URL.
+pub fn fetch_search_addons(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    query: String,
+    sources: Vec<addons::SearchSource>,
+) {
+    std::thread::spawn(move || {
+        let (metas, notes) = search_addons_blocking(&client, &query, &sources);
+        for note in &notes {
+            eprintln!("[origin] search skipped {note}");
+        }
+        let result = if metas.is_empty() && !notes.is_empty() {
+            Err(notes.join("; "))
         } else {
             Ok(metas)
         };
@@ -414,41 +555,132 @@ pub fn fetch_search(client: reqwest::blocking::Client, tx: Sender<NetEvent>, que
     });
 }
 
-/// Full meta (episodes for series) from Cinemeta.
+/// Search Cinemeta movies + series only (signed-out / legacy path).
+/// Prefer `fetch_search_addons` with the account's sources.
+pub fn fetch_search(client: reqwest::blocking::Client, tx: Sender<NetEvent>, query: String) {
+    fetch_search_addons(client, tx, query, vec![cinemeta_search_source()]);
+}
+
+/// Full meta from ordered sources: try each addon in order (5s
+/// each), first usable answer wins; broken/slow/empty answers are
+/// skipped. Err joins every source's failure note by name.
+pub fn meta_from_blocking(
+    client: &reqwest::blocking::Client,
+    type_: &str,
+    id: &str,
+    sources: &[addons::MetaSource],
+) -> Result<addon::Meta, String> {
+    if sources.is_empty() {
+        return Err("no addon serves meta for this title".to_string());
+    }
+    let mut notes: Vec<String> = Vec::new();
+    for source in sources {
+        let url = addon::meta_url(&source.base, type_, id);
+        let result = get_text_timeout(client, &url, Duration::from_secs(5))
+            .and_then(|t| {
+                addon::MetaResponse::parse(&t)
+                    .map(|r| r.meta)
+                    .map_err(|_| "unreadable answer".to_string())
+            })
+            .and_then(|mut meta| {
+                if meta.id.trim().is_empty() {
+                    Err("empty meta".to_string())
+                } else {
+                    if meta.type_.trim().is_empty() {
+                        meta.type_ = type_.to_string();
+                    }
+                    Ok(meta)
+                }
+            });
+        match result {
+            Ok(meta) => return Ok(meta),
+            Err(e) => notes.push(format!("{}: {e}", source.name)),
+        }
+    }
+    Err(notes.join("; "))
+}
+
+/// Append the Cinemeta fallback unless already present.
+fn with_cinemeta_fallback(mut sources: Vec<addons::MetaSource>) -> Vec<addons::MetaSource> {
+    if !sources.iter().any(|s| s.base == CINEMETA) {
+        sources.push(cinemeta_meta_source());
+    }
+    sources
+}
+
+/// Full meta (episodes for series) from the account's meta addons
+/// in installed order, Cinemeta last. `sources` comes from
+/// `Addons::meta_sources(type, id)`.
+pub fn fetch_meta_from(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    type_: String,
+    id: String,
+    sources: Vec<addons::MetaSource>,
+) {
+    std::thread::spawn(move || {
+        let sources = with_cinemeta_fallback(sources);
+        let result = meta_from_blocking(&client, &type_, &id, &sources);
+        let _ = tx.send(NetEvent::Meta { id, result });
+    });
+}
+
+/// Full meta from Cinemeta only (signed-out / legacy path).
 pub fn fetch_meta(
     client: reqwest::blocking::Client,
     tx: Sender<NetEvent>,
     type_: String,
     id: String,
 ) {
+    fetch_meta_from(client, tx, type_, id, Vec::new());
+}
+
+/// Hover-preview meta from the account's meta addons, Cinemeta last
+/// (trailerStreams live in full meta, not catalog entries).
+pub fn fetch_preview_meta_from(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    type_: String,
+    id: String,
+    sources: Vec<addons::MetaSource>,
+) {
     std::thread::spawn(move || {
-        let url = addon::meta_url(CINEMETA, &type_, &id);
-        let result = get_text(&client, &url)
-            .and_then(|t| addon::MetaResponse::parse(&t).map_err(|e| e.to_string()))
-            .map(|r| r.meta);
-        let _ = tx.send(NetEvent::Meta { id, result });
+        let sources = with_cinemeta_fallback(sources);
+        let result = meta_from_blocking(&client, &type_, &id, &sources);
+        let _ = tx.send(NetEvent::PreviewMeta { id, result });
     });
 }
 
-/// Full meta for a hover preview (trailerStreams live there, not in
-/// catalog entries).
+/// Hover-preview meta from Cinemeta only (signed-out / legacy path).
 pub fn fetch_preview_meta(
     client: reqwest::blocking::Client,
     tx: Sender<NetEvent>,
     type_: String,
     id: String,
 ) {
-    std::thread::spawn(move || {
-        let url = addon::meta_url(CINEMETA, &type_, &id);
-        let result = get_text(&client, &url)
-            .and_then(|t| addon::MetaResponse::parse(&t).map_err(|e| e.to_string()))
-            .map(|r| r.meta);
-        let _ = tx.send(NetEvent::PreviewMeta { id, result });
-    });
+    fetch_preview_meta_from(client, tx, type_, id, Vec::new());
 }
 
 /// Stream list from one addon base for a movie/episode id.
-/// Per-addon timeout: one slow addon must not hold the picker hostage.
+/// Per-addon timeout: one slow addon must not hold the picker
+/// hostage — but aggregators (AIOStreams-style) fan out to many
+/// scrapers/debrid services and routinely need well over 8s for a
+/// first answer, while meta addons answer in well under a second.
+/// At 8s the aggregator timed out and looked "not loaded" next to
+/// the fast metadata addon. 25s, in parallel with every other
+/// addon, with the picker showing it as pending meanwhile.
+pub fn streams_blocking(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    type_: &str,
+    id: &str,
+) -> Result<Vec<addon::Stream>, String> {
+    let url = addon::stream_url(base, type_, id);
+    get_text_timeout(client, &url, Duration::from_secs(25))
+        .and_then(|t| addon::StreamResponse::parse(&t).map_err(|_| "bad stream answer".to_string()))
+        .map(|r| r.streams)
+}
+
 pub fn fetch_streams(
     client: reqwest::blocking::Client,
     tx: Sender<NetEvent>,
@@ -459,12 +691,7 @@ pub fn fetch_streams(
     id: String,
 ) {
     std::thread::spawn(move || {
-        let url = addon::stream_url(&base, &type_, &id);
-        let result = get_text_timeout(&client, &url, Duration::from_secs(8))
-            .and_then(|t| {
-                addon::StreamResponse::parse(&t).map_err(|_| "bad stream answer".to_string())
-            })
-            .map(|r| r.streams);
+        let result = streams_blocking(&client, &base, &type_, &id);
         let _ = tx.send(NetEvent::Streams {
             gen,
             id,
@@ -1039,4 +1266,290 @@ pub fn download_update(
         let result = crate::update::download_and_stage(&client, &info);
         let _ = tx.send(NetEvent::UpdateDownloaded { result });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// Minimal mock addon server: routes by path prefix, records
+    /// request lines. Returns (base_url, recorded_requests).
+    fn mock_addon(
+        routes: Vec<(&'static str, u16, &'static str)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_thread = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let routes = routes.clone();
+                let seen = seen_thread.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let (status, body) = routes
+                        .iter()
+                        .find(|(prefix, _, _)| path.starts_with(prefix))
+                        .map(|(_, s, b)| (*s, *b))
+                        .unwrap_or((404, "{}"));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn search_source(base: &str, name: &str, catalogs: Vec<(&str, &str)>) -> addons::SearchSource {
+        addons::SearchSource {
+            base: base.to_string(),
+            name: name.to_string(),
+            catalogs: catalogs
+                .into_iter()
+                .map(|(type_, id)| addon::CatalogDef {
+                    id: id.to_string(),
+                    type_: type_.to_string(),
+                    name: id.to_string(),
+                    extra: vec![addon::CatalogExtra {
+                        name: "search".to_string(),
+                        options: Vec::new(),
+                        is_required: false,
+                    }],
+                    extra_supported: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn search_merges_dedupes_and_skips_broken() {
+        // Addon A: configured base (query token must survive), two
+        // catalogs, one meta missing its type.
+        let (base_a, seen_a) = mock_addon(vec![
+            (
+                "/cfg/catalog/movie/top/",
+                200,
+                r#"{"metas":[{"id":"tt1","type":"movie","name":"Dune"},
+                             {"id":"tt2","name":"Typeless"}]}"#,
+            ),
+            (
+                "/cfg/catalog/series/top/",
+                200,
+                r#"{"metas":[{"id":"tt9","type":"series","name":"Show"}]}"#,
+            ),
+        ]);
+        // Addon B: duplicates tt1 (must lose to A), adds tt3.
+        let (base_b, _seen_b) = mock_addon(vec![(
+            "/catalog/movie/top/",
+            200,
+            r#"{"metas":[{"id":"tt1","type":"movie","name":"Dune (B copy)"},
+                         {"id":"tt3","type":"movie","name":"Other"}]}"#,
+        )]);
+        // Addon C: broken (500) — skipped with a note, search lives.
+        let (base_c, _seen_c) = mock_addon(vec![("/catalog/", 500, "boom")]);
+
+        let sources = vec![
+            search_source(
+                &format!("{base_a}/cfg?token=sekret"),
+                "Addon A",
+                vec![("movie", "top"), ("series", "top")],
+            ),
+            search_source(&base_b, "Addon B", vec![("movie", "top")]),
+            search_source(&base_c, "Broken C", vec![("movie", "top")]),
+            // Same source again: de-duped, never queried twice.
+            search_source(&base_b, "Addon B", vec![("movie", "top")]),
+        ];
+        let (metas, notes) = search_addons_blocking(&client(), "dune part", &sources);
+
+        assert_eq!(
+            metas
+                .iter()
+                .map(|m| (m.type_.as_str(), m.id.as_str(), m.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("movie", "tt1", "Dune"),
+                ("movie", "tt2", "Typeless"),
+                ("series", "tt9", "Show"),
+                ("movie", "tt3", "Other"),
+            ]
+        );
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("Broken C:"), "note: {notes:?}");
+        assert!(!notes[0].contains("sekret"));
+
+        let requests = seen_a.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.contains("search=dune%20part.json?token=sekret")),
+            "config query + encoded search preserved: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn search_all_broken_reports_notes() {
+        let (base, _seen) = mock_addon(vec![("/catalog/", 503, "down")]);
+        let sources = vec![search_source(&base, "Down", vec![("movie", "top")])];
+        let (metas, notes) = search_addons_blocking(&client(), "x", &sources);
+        assert!(metas.is_empty());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("Down:"));
+    }
+
+    #[test]
+    fn meta_fallback_order_first_success_wins() {
+        let (broken, _s1) = mock_addon(vec![("/meta/", 500, "boom")]);
+        let (empty, _s2) = mock_addon(vec![("/meta/", 200, r#"{"meta":{"name":"no id"}}"#)]);
+        let (good, seen_good) = mock_addon(vec![(
+            "/meta/movie/tt1.json",
+            200,
+            r#"{"meta":{"id":"tt1","name":"From Good Addon"}}"#,
+        )]);
+        let (never, seen_never) = mock_addon(vec![(
+            "/meta/",
+            200,
+            r#"{"meta":{"id":"tt1","type":"movie","name":"Never Asked"}}"#,
+        )]);
+        let sources = vec![
+            addons::MetaSource {
+                base: broken,
+                name: "Broken".into(),
+            },
+            addons::MetaSource {
+                base: empty,
+                name: "Empty".into(),
+            },
+            addons::MetaSource {
+                base: good,
+                name: "Good".into(),
+            },
+            addons::MetaSource {
+                base: never,
+                name: "Never".into(),
+            },
+        ];
+        let meta = meta_from_blocking(&client(), "movie", "tt1", &sources).unwrap();
+        assert_eq!(meta.name, "From Good Addon");
+        assert_eq!(meta.type_, "movie", "missing type filled from request");
+        assert_eq!(seen_good.lock().unwrap().len(), 1);
+        assert!(
+            seen_never.lock().unwrap().is_empty(),
+            "later sources not queried after first success"
+        );
+    }
+
+    #[test]
+    fn meta_all_fail_joins_notes_and_cinemeta_fallback_appended() {
+        let (broken, _s) = mock_addon(vec![("/meta/", 404, "{}")]);
+        let sources = vec![addons::MetaSource {
+            base: broken,
+            name: "Broken".into(),
+        }];
+        let err = meta_from_blocking(&client(), "movie", "tt1", &sources).unwrap_err();
+        assert!(err.starts_with("Broken:"), "{err}");
+
+        let with = with_cinemeta_fallback(sources);
+        assert_eq!(with.len(), 2);
+        assert_eq!(with[1].base, CINEMETA);
+        let already = with_cinemeta_fallback(vec![cinemeta_meta_source()]);
+        assert_eq!(already.len(), 1, "Cinemeta never duplicated");
+    }
+
+    #[test]
+    fn cinemeta_search_source_shape() {
+        let src = cinemeta_search_source();
+        assert_eq!(src.base, CINEMETA);
+        assert_eq!(
+            src.catalogs
+                .iter()
+                .map(|c| (c.type_.as_str(), c.id.as_str()))
+                .collect::<Vec<_>>(),
+            [("movie", "top"), ("series", "top")]
+        );
+        assert!(src.catalogs.iter().all(|c| c.is_searchable()));
+    }
+
+    #[test]
+    fn streams_from_configured_aggregator_base() {
+        // AIOStreams shape: config segment in the path, multiline
+        // labels, string fileIdx, float videoSize, junk entries.
+        let (base, seen) = mock_addon(vec![(
+            "/fake-config/stream/movie/tt1160419.json",
+            200,
+            r#"{"streams": [
+                {"name": "AIOStreams | Torrentio\n1080p",
+                 "description": "💾 1.4 GB 👤 340 ⚡ RD Cached",
+                 "url": "https://debrid.example/dl/movie.mkv",
+                 "behaviorHints": {"videoSize": 1503238553.0}},
+                null,
+                {"name": "AIOStreams | Comet\n2160p",
+                 "infoHash": "0123456789abcdef0123456789abcdef01234567",
+                 "fileIdx": "0", "sources": null, "behaviorHints": null}
+            ]}"#,
+        )]);
+        let streams = streams_blocking(
+            &client(),
+            &format!("{base}/fake-config"),
+            "movie",
+            "tt1160419",
+        )
+        .unwrap();
+        assert_eq!(streams.len(), 2);
+        assert!(streams[0].is_direct());
+        assert_eq!(streams[1].file_idx, Some(0));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["/fake-config/stream/movie/tt1160419.json"],
+            "config segment preserved in the stream request"
+        );
+    }
+
+    /// Live public manifests: fetch + parse + capability summary.
+    /// Ignored by default (network); run explicitly:
+    /// cargo test live_public_manifests -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_public_manifests_parse() {
+        let client = client();
+        for (label, base) in [
+            ("Cinemeta", CINEMETA),
+            ("WatchHub", WATCHHUB),
+            ("OpenSubtitles", "https://opensubtitles-v3.strem.io"),
+        ] {
+            let url = addon::manifest_url(base);
+            let text = get_text_timeout(&client, &url, Duration::from_secs(15))
+                .unwrap_or_else(|e| panic!("{label} manifest fetch failed: {e}"));
+            let manifest = addon::Manifest::parse(&text)
+                .unwrap_or_else(|e| panic!("{label} manifest parse failed: {e}"));
+            manifest
+                .validate()
+                .unwrap_or_else(|e| panic!("{label} manifest invalid: {e}"));
+            eprintln!(
+                "[live] {label}: id={} name={} resources={:?} types={:?} \
+                 catalogs={} searchable={} home_ok={} configurable={} \
+                 configuration_required={}",
+                manifest.id,
+                manifest.name,
+                manifest.resource_names(),
+                manifest.types,
+                manifest.valid_catalogs().len(),
+                manifest.search_catalogs().len(),
+                manifest.home_catalogs().len(),
+                manifest.behavior_hints.configurable,
+                manifest.behavior_hints.configuration_required,
+            );
+        }
+    }
 }

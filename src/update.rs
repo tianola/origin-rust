@@ -35,6 +35,15 @@ pub fn parse_version(v: &str) -> (u64, u64, u64) {
     let n = |p: Option<&str>| p.and_then(|s| s.parse().ok()).unwrap_or(0);
     (n(parts.next()), n(parts.next()), n(parts.next()))
 }
+/// Startup check throttle: at most once per day, opt-out respected.
+pub fn should_check_now(enabled: bool, last_check_epoch: i64, now_epoch: i64) -> bool {
+    enabled && now_epoch - last_check_epoch >= 86_400
+}
+/// Prompt only for a strictly newer release.
+pub fn should_prompt(latest: &str, current: &str, dismissed_version: &str) -> bool {
+    is_newer(latest, current) && latest.trim_start_matches('v') != dismissed_version
+}
+
 pub fn is_newer(latest: &str, current: &str) -> bool {
     parse_version(latest) > parse_version(current)
 }
@@ -302,6 +311,12 @@ mod tests {
         assert!(!is_newer("v0.4.9", "0.5.0"));
         assert!(!is_newer("v0.6.0", "0.6.0"));
         assert!(is_newer("v1.0.0", "0.9.9"));
+        assert!(is_newer("v0.9.0", "0.8.0"), "0.8 -> 0.9 prompts");
+        assert!(should_prompt("v0.9.0", "0.8.0", ""));
+        assert!(!should_prompt("v0.9.0", "0.8.0", "0.9.0"));
+        assert!(!should_check_now(false, 0, 999_999_999));
+        assert!(should_check_now(true, 0, 999_999_999));
+        assert!(!should_check_now(true, 1000, 1000 + 3600));
     }
     #[test]
     fn parse_release_picks_setup_over_zip() {

@@ -32,9 +32,11 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — 0.8.0, honestly (deep links + Windows integration + backup)
+## Status — 0.9.0, honestly (widescreen + account addons + cache streaming)
 
-New in 0.8.0: validated deep links (`magnet:` → torrent download,
+New in 0.9.0: layout fills any aspect (21:9/16:9/16:10/4:3, no UI black bars); account addons used everywhere on sign-in (Home rows, search, meta, streams, subtitles; configured AIOStreams/AIOMetadata shapes, dropped addons explained); torrent cache streaming like Stremio (disk cache, HTTP Range, seek priority, replay reuse; magnet streams, download only on D); auto best source with fallback; once/day update prompt. Tests 142/142.
+
+Previously 0.8.0: validated deep links (`magnet:` → torrent download,
 `stremio://…/manifest.json` → addon install, `stremio://detail/…`
 → title page; hostile schemes rejected, raw links never logged or
 shelled), Settings rows for opt-in per-user `magnet:`/`stremio:`

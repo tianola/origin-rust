@@ -714,16 +714,12 @@ fn monitor_label(window: &Window) -> String {
     }
 }
 
-fn letterbox(win_w: u32, win_h: u32) -> (i32, i32, i32, i32) {
-    let target = 16.0 / 9.0;
-    let aspect = win_w as f32 / win_h.max(1) as f32;
-    if aspect > target {
-        let w = (win_h as f32 * target) as i32;
-        ((win_w as i32 - w) / 2, 0, w, win_h as i32)
-    } else {
-        let h = (win_w as f32 / target) as i32;
-        (0, (win_h as i32 - h) / 2, win_w as i32, h)
-    }
+/// UI fills the whole window at any aspect (widescreen fix 0.9.0):
+/// layout height is 1080 units, layout width follows the aspect, so
+/// there are no black bars around the UI. Only video letterboxes,
+/// inside mpv, for its own aspect.
+fn full_viewport(win_w: u32, win_h: u32) -> (i32, i32, i32, i32) {
+    (0, 0, win_w.max(1) as i32, win_h.max(1) as i32)
 }
 
 impl Runner {
@@ -731,7 +727,7 @@ impl Runner {
         match &self.gl {
             Some(gl) => {
                 let size = gl.window.inner_size();
-                letterbox(size.width, size.height)
+                full_viewport(size.width, size.height)
             }
             None => (0, 0, 1920, 1080),
         }
@@ -740,7 +736,8 @@ impl Runner {
     fn to_layout(&self, px: f64, py: f64) -> (f32, f32) {
         let (vx, vy, vw, vh) = self.viewport();
         (
-            (px as f32 - vx as f32) / vw as f32 * ui::LAYOUT_W,
+            (px as f32 - vx as f32) / vw as f32
+                * ui::layout_w_for(vw.max(1) as u32, vh.max(1) as u32),
             (py as f32 - vy as f32) / vh as f32 * ui::LAYOUT_H,
         )
     }
@@ -756,11 +753,11 @@ impl Runner {
                 let max_h = (ms.height as f32 * 0.88) as u32;
                 if self.args.width > max_w {
                     self.args.width = max_w;
-                    self.args.height = self.args.width * 9 / 16;
+                    // keep height: layout follows aspect now
                 }
                 if self.args.height > max_h {
                     self.args.height = max_h;
-                    self.args.width = self.args.height * 16 / 9;
+                    // keep width: layout follows aspect now
                 }
                 log_line(&format!(
                     "monitor {}x{} scale={} -> window {}x{}",
