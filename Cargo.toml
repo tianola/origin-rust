@@ -32,7 +32,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "fs", "net", "sync"] }
 # Auto-update: SHA-256 digest verification + portable zip extraction.
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3
