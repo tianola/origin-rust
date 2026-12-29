@@ -41,10 +41,16 @@ impl LibraryItem {
             .map(|s| s.to_string())
     }
     pub fn removed(&self) -> bool {
-        self.raw.get("removed").and_then(|v| v.as_bool()).unwrap_or(false)
+        self.raw
+            .get("removed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
     pub fn temp(&self) -> bool {
-        self.raw.get("temp").and_then(|v| v.as_bool()).unwrap_or(false)
+        self.raw
+            .get("temp")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
     }
     pub fn mtime_ms(&self) -> i64 {
         self.raw
@@ -86,9 +92,7 @@ impl LibraryItem {
         !self.removed() && !self.temp()
     }
     pub fn in_continue_watching(&self) -> bool {
-        self.type_() != "other"
-            && (!self.removed() || self.temp())
-            && self.time_offset_ms() > 0
+        self.type_() != "other" && (!self.removed() || self.temp()) && self.time_offset_ms() > 0
     }
     pub fn progress_frac(&self) -> f32 {
         let d = self.duration_ms();
@@ -138,12 +142,7 @@ impl LibraryItem {
     }
 
     /// Record playback progress (ms). Keeps history fields coherent.
-    pub fn record_progress(
-        &mut self,
-        video_id: Option<&str>,
-        position_ms: i64,
-        duration_ms: i64,
-    ) {
+    pub fn record_progress(&mut self, video_id: Option<&str>, position_ms: i64, duration_ms: i64) {
         let now = storage::now_iso();
         {
             let st = self.state_mut();
@@ -252,7 +251,10 @@ impl Library {
                     obj.insert(
                         "genres".into(),
                         Value::Array(
-                            meta.genres().iter().map(|g| Value::String(g.clone())).collect(),
+                            meta.genres()
+                                .iter()
+                                .map(|g| Value::String(g.clone()))
+                                .collect(),
                         ),
                     );
                 }
@@ -317,11 +319,9 @@ impl Library {
             .iter()
             .filter(|i| i.type_() != "other")
             .filter(|i| !(i.removed() && !i.temp() && i.mtime_ms() < year_ago))
-            .filter(|i| {
-                match remote_meta.iter().find(|(id, _)| id == i.id()) {
-                    Some((_, remote_ms)) => i.mtime_ms() > *remote_ms,
-                    None => true,
-                }
+            .filter(|i| match remote_meta.iter().find(|(id, _)| id == i.id()) {
+                Some((_, remote_ms)) => i.mtime_ms() > *remote_ms,
+                None => true,
             })
             .map(|i| i.raw.clone())
             .collect()
@@ -459,26 +459,44 @@ mod tests {
     #[test]
     fn continue_watching_predicate_matches_core() {
         let base = |removed: bool, temp: bool, offset: i64| {
-            item(json!({"_id":"tt1","name":"X","type":"movie","removed":removed,"temp":temp,
+            item(
+                json!({"_id":"tt1","name":"X","type":"movie","removed":removed,"temp":temp,
                         "_mtime":"2026-12-29T10:00:00.000Z",
-                        "state":{"timeOffset":offset,"duration":1000}}))
+                        "state":{"timeOffset":offset,"duration":1000}}),
+            )
         };
         assert!(base(false, false, 500).in_continue_watching());
-        assert!(base(true, true, 500).in_continue_watching(), "temp tracking shows");
-        assert!(!base(true, false, 500).in_continue_watching(), "removed hides");
-        assert!(!base(false, false, 0).in_continue_watching(), "not started hides");
-        let other = item(json!({"_id":"x","type":"other","removed":false,"temp":false,
-                                "state":{"timeOffset":5}}));
+        assert!(
+            base(true, true, 500).in_continue_watching(),
+            "temp tracking shows"
+        );
+        assert!(
+            !base(true, false, 500).in_continue_watching(),
+            "removed hides"
+        );
+        assert!(
+            !base(false, false, 0).in_continue_watching(),
+            "not started hides"
+        );
+        let other = item(
+            json!({"_id":"x","type":"other","removed":false,"temp":false,
+                                "state":{"timeOffset":5}}),
+        );
         assert!(!other.in_continue_watching());
     }
 
     #[test]
     fn datastore_meta_parse_and_merge_last_writer_wins() {
         let meta = parse_datastore_meta(&json!([["tt1", 1000], ["tt2", 2000], ["bad"]]));
-        assert_eq!(meta, vec![("tt1".to_string(), 1000), ("tt2".to_string(), 2000)]);
+        assert_eq!(
+            meta,
+            vec![("tt1".to_string(), 1000), ("tt2".to_string(), 2000)]
+        );
         let mut lib = Library::default();
-        lib.items.push(item(json!({"_id":"tt1","name":"Old","type":"movie","removed":false,
-                                   "_mtime":"2026-12-01T00:00:00.000Z","state":{}})));
+        lib.items.push(item(
+            json!({"_id":"tt1","name":"Old","type":"movie","removed":false,
+                                   "_mtime":"2026-12-01T00:00:00.000Z","state":{}}),
+        ));
         let changed = lib.merge_remote(vec![
             json!({"_id":"tt1","name":"New","type":"movie","removed":false,
                    "_mtime":"2026-12-29T00:00:00.000Z","state":{},"futureField":{"keep":true}}),
@@ -523,7 +541,10 @@ mod tests {
             ("datastoreGet", Ok(json!([change.clone()]))),
         ]);
         datastore_put_verified(&mock, "key", &[change.clone()]).unwrap();
-        assert_eq!(mock.calls.borrow().as_slice(), ["datastorePut", "datastoreGet"]);
+        assert_eq!(
+            mock.calls.borrow().as_slice(),
+            ["datastorePut", "datastoreGet"]
+        );
         // stale read-back -> error, not silent success
         let stale = json!({"_id":"tt1","_mtime":"2026-12-01T00:00:00.000Z"});
         let mock = MockTransport::new(vec![

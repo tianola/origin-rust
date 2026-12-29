@@ -25,7 +25,10 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(p).join("origin-rust");
         }
         if let Some(p) = std::env::var_os("HOME") {
-            return PathBuf::from(p).join(".local").join("share").join("origin-rust");
+            return PathBuf::from(p)
+                .join(".local")
+                .join("share")
+                .join("origin-rust");
         }
     }
     PathBuf::from(".origin-data")
@@ -124,9 +127,7 @@ pub fn epoch_ms_from_iso(s: &str) -> i64 {
     if b.len() < 19 {
         return 0;
     }
-    let num = |a: usize, n: usize| -> Option<i64> {
-        s.get(a..a + n)?.parse().ok()
-    };
+    let num = |a: usize, n: usize| -> Option<i64> { s.get(a..a + n)?.parse().ok() };
     let (Some(year), Some(month), Some(day), Some(h), Some(mi), Some(sec)) = (
         num(0, 4),
         num(5, 2),

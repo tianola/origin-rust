@@ -114,7 +114,8 @@ impl TextEngine {
     }
 
     pub fn measure(&mut self, text: &str, size: f32, weight: FontWeight) -> f32 {
-        self.layout(text, size, weight, None, 1.0, Align::Left).width
+        self.layout(text, size, weight, None, 1.0, Align::Left)
+            .width
     }
 
     /// Rasterise one glyph (at the scale baked into its cache key).

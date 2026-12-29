@@ -219,7 +219,9 @@ mod tests {
         assert_eq!(f.seeders, Some(340));
         assert_eq!(f.size_bytes, Some((1.4 * 1_073_741_824f64) as u64));
         assert_eq!(f.class, Some(StreamClass::Torrent));
-        let st = stream(r#"{"url":"https://a.example/v.mkv","title":"2160p HDR seeders: 12 size: 14 GB"}"#);
+        let st = stream(
+            r#"{"url":"https://a.example/v.mkv","title":"2160p HDR seeders: 12 size: 14 GB"}"#,
+        );
         let f = parse_facts(&st);
         assert_eq!(f.quality, 2160);
         assert!(f.hdr);
@@ -233,11 +235,20 @@ mod tests {
         let torrent_2160 = parse_facts(&stream(
             r#"{"infoHash":"x","title":"2160p 👤 9000 💾 20 GB"}"#,
         ));
-        assert!(score(&direct_720) > score(&torrent_2160), "playable now wins");
-        let a = parse_facts(&stream(r#"{"url":"https://a.example/v","title":"1080p 👤 10 💾 2 GB"}"#));
-        let b = parse_facts(&stream(r#"{"url":"https://a.example/v","title":"1080p 👤 800 💾 2 GB"}"#));
+        assert!(
+            score(&direct_720) > score(&torrent_2160),
+            "playable now wins"
+        );
+        let a = parse_facts(&stream(
+            r#"{"url":"https://a.example/v","title":"1080p 👤 10 💾 2 GB"}"#,
+        ));
+        let b = parse_facts(&stream(
+            r#"{"url":"https://a.example/v","title":"1080p 👤 800 💾 2 GB"}"#,
+        ));
         assert!(score(&b) > score(&a));
-        let c = parse_facts(&stream(r#"{"url":"https://a.example/v","title":"720p 👤 800 💾 1 GB"}"#));
+        let c = parse_facts(&stream(
+            r#"{"url":"https://a.example/v","title":"720p 👤 800 💾 1 GB"}"#,
+        ));
         assert!(score(&a) > score(&c), "quality beats seeders at same class");
         assert!(explain(&b).contains("1080p"));
         assert!(explain(&b).contains("800 seeders"));

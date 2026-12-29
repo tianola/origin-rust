@@ -82,7 +82,9 @@ pub fn parse_room_code(code: &str) -> Result<(String, u16, String), String> {
         return Err("Room code looks like 192.168.1.5-54321-1234".into());
     }
     let (pin, port, ip) = (parts[0], parts[1], parts[2]);
-    let port: u16 = port.parse().map_err(|_| "Room code port is not a number".to_string())?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| "Room code port is not a number".to_string())?;
     if ip.is_empty() || pin.len() != 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
         return Err("Room code looks like 192.168.1.5-54321-1234".into());
     }
@@ -153,7 +155,9 @@ fn spawn_reader(stream: TcpStream, tx: Sender<SyncMsg>, peers: Option<Peers>, pi
 }
 
 fn broadcast(peers: &Peers, msg: &SyncMsg) {
-    let Ok(line) = serde_json::to_string(msg) else { return };
+    let Ok(line) = serde_json::to_string(msg) else {
+        return;
+    };
     let mut guard = peers.lock().unwrap();
     guard.retain_mut(|s| writeln!(s, "{line}").is_ok());
 }
@@ -170,8 +174,8 @@ pub struct Session {
 
 impl Session {
     pub fn host() -> Result<Session, String> {
-        let listener = TcpListener::bind("0.0.0.0:0")
-            .map_err(|e| format!("Could not open a room: {e}"))?;
+        let listener =
+            TcpListener::bind("0.0.0.0:0").map_err(|e| format!("Could not open a room: {e}"))?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         let pin = pin_from_time();
         let code = room_code(&local_ip(), port, &pin);
@@ -193,7 +197,14 @@ impl Session {
                 );
             }
         });
-        Ok(Session { is_host: true, code, peer_count: 0, tx, peers, rx })
+        Ok(Session {
+            is_host: true,
+            code,
+            peer_count: 0,
+            tx,
+            peers,
+            rx,
+        })
     }
 
     pub fn join(code: &str) -> Result<Session, String> {

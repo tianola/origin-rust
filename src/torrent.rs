@@ -257,8 +257,7 @@ pub fn plan_eviction(entries: &[CacheEntry], cap: u64) -> Vec<PathBuf> {
         return Vec::new();
     }
     let mut excess = total - cap;
-    let mut candidates: Vec<&CacheEntry> =
-        entries.iter().filter(|e| !e.protected).collect();
+    let mut candidates: Vec<&CacheEntry> = entries.iter().filter(|e| !e.protected).collect();
     candidates.sort_by_key(|e| e.last_used);
     let mut out = Vec::new();
     for e in candidates {
@@ -633,10 +632,7 @@ impl TorrentEngine {
         let listener = rt
             .block_on(tokio::net::TcpListener::bind(("0.0.0.0", 0)))
             .map_err(|e| format!("stream server bind: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| e.to_string())?
-            .port();
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let registry = Arc::new(StreamRegistry {
             map: Mutex::new(HashMap::new()),
             token: make_token(),
@@ -708,50 +704,40 @@ impl TorrentEngine {
     ) -> Result<StartedTorrent, String> {
         let out = output_dir.unwrap_or_else(|| self.cache_root.join(&req.info_hash));
         let _ = std::fs::create_dir_all(&out);
-        let only_files = req
-            .file_idx
-            .filter(|i| *i >= 0)
-            .map(|i| vec![i as usize]);
+        let only_files = req.file_idx.filter(|i| *i >= 0).map(|i| vec![i as usize]);
         let magnet = req.magnet();
-        let handle = self
-            .rt
-            .block_on(async {
-                let opts = AddTorrentOptions {
-                    overwrite: true,
-                    only_files,
-                    output_folder: Some(out.to_string_lossy().into_owned()),
-                    trackers: if req.trackers.is_empty() {
-                        None
-                    } else {
-                        Some(req.trackers.clone())
-                    },
-                    paused,
-                    initial_peers: if req.initial_peers.is_empty() {
-                        None
-                    } else {
-                        Some(req.initial_peers.clone())
-                    },
-                    ..Default::default()
-                };
-                let resp = self
-                    .session
-                    .add_torrent(AddTorrent::from_url(magnet.as_str()), Some(opts))
-                    .await
-                    .map_err(|e| format!("add torrent: {e:#}"))?;
-                resp.into_handle()
-                    .ok_or_else(|| "torrent was not added".to_string())
-            })?;
+        let handle = self.rt.block_on(async {
+            let opts = AddTorrentOptions {
+                overwrite: true,
+                only_files,
+                output_folder: Some(out.to_string_lossy().into_owned()),
+                trackers: if req.trackers.is_empty() {
+                    None
+                } else {
+                    Some(req.trackers.clone())
+                },
+                paused,
+                initial_peers: if req.initial_peers.is_empty() {
+                    None
+                } else {
+                    Some(req.initial_peers.clone())
+                },
+                ..Default::default()
+            };
+            let resp = self
+                .session
+                .add_torrent(AddTorrent::from_url(magnet.as_str()), Some(opts))
+                .await
+                .map_err(|e| format!("add torrent: {e:#}"))?;
+            resp.into_handle()
+                .ok_or_else(|| "torrent was not added".to_string())
+        })?;
         // Metadata is resolved by add_torrent for magnets; read files.
         let files: Vec<(String, u64)> = handle
             .with_metadata(|m| {
                 m.file_infos
                     .iter()
-                    .map(|f| {
-                        (
-                            f.relative_filename.to_string_lossy().into_owned(),
-                            f.len,
-                        )
-                    })
+                    .map(|f| (f.relative_filename.to_string_lossy().into_owned(), f.len))
                     .collect()
             })
             .map_err(|e| format!("torrent metadata: {e:#}"))?;
@@ -786,7 +772,12 @@ impl TorrentEngine {
         })
     }
 
-    pub fn stats(&self, handle: &ManagedTorrentHandle, file_id: usize, file_len: u64) -> TorrentStatsView {
+    pub fn stats(
+        &self,
+        handle: &ManagedTorrentHandle,
+        file_id: usize,
+        file_len: u64,
+    ) -> TorrentStatsView {
         let s = handle.stats();
         let (peers_live, peers_seeders, down_mib, up_mib) = match &s.live {
             Some(live) => (
@@ -809,10 +800,7 @@ impl TorrentEngine {
             up_mib,
             finished: s.finished,
             paused: matches!(s.state, TorrentStatsState::Paused)
-                || matches!(
-                    s.state,
-                    TorrentStatsState::Initializing { paused: true }
-                ),
+                || matches!(s.state, TorrentStatsState::Initializing { paused: true }),
             error: s.error,
         }
     }
@@ -893,9 +881,7 @@ async fn serve_conn(
         }
     }
     let respond = |status: &str, extra: String| {
-        format!(
-            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{extra}\r\n"
-        )
+        format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n{extra}\r\n")
     };
     // /<token>/<info_hash>/<file_id>
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -1018,7 +1004,8 @@ mod tests {
         assert_eq!(m.info_hash, "88594aaacbde40ef3e2510c47374ec0aa396c08e");
         assert_eq!(m.name.as_deref(), Some("Big Buck Bunny"));
         assert_eq!(m.trackers.len(), 2);
-        let again = parse_magnet(&magnet_uri(&m.info_hash, m.name.as_deref(), &m.trackers)).unwrap();
+        let again =
+            parse_magnet(&magnet_uri(&m.info_hash, m.name.as_deref(), &m.trackers)).unwrap();
         assert_eq!(again, m);
         // bare hash + garbage
         assert!(parse_magnet("88594aaacbde40ef3e2510c47374ec0aa396c08e").is_ok());
@@ -1067,9 +1054,24 @@ mod tests {
     #[test]
     fn cache_cap_eviction_oldest_first_protected_kept() {
         let entries = vec![
-            CacheEntry { path: "old".into(), bytes: 600, last_used: 1, protected: false },
-            CacheEntry { path: "mid".into(), bytes: 600, last_used: 2, protected: false },
-            CacheEntry { path: "playing".into(), bytes: 600, last_used: 0, protected: true },
+            CacheEntry {
+                path: "old".into(),
+                bytes: 600,
+                last_used: 1,
+                protected: false,
+            },
+            CacheEntry {
+                path: "mid".into(),
+                bytes: 600,
+                last_used: 2,
+                protected: false,
+            },
+            CacheEntry {
+                path: "playing".into(),
+                bytes: 600,
+                last_used: 0,
+                protected: true,
+            },
         ];
         // total 1800, cap 1200 -> evict oldest unprotected only
         assert_eq!(plan_eviction(&entries, 1200), vec![PathBuf::from("old")]);
@@ -1107,7 +1109,7 @@ mod tests {
 /// localhost, then stream it through the real engine + HTTP range
 /// server exactly like playback does. Returns report lines.
 pub fn selftest_local(file: &Path) -> Result<Vec<String>, String> {
-    use librqbit::{CreateTorrentOptions, create_torrent};
+    use librqbit::{create_torrent, CreateTorrentOptions};
     crate::net::install_crypto_provider();
     let mut lines = Vec::new();
     let file = file
@@ -1141,7 +1143,9 @@ pub fn selftest_local(file: &Path) -> Result<Vec<String>, String> {
         )
         .await
         .map_err(|e| format!("create_torrent: {e:#}"))?;
-        let bytes = created.as_bytes().map_err(|e| format!("torrent bytes: {e:#}"))?;
+        let bytes = created
+            .as_bytes()
+            .map_err(|e| format!("torrent bytes: {e:#}"))?;
         let hash = created.info_hash().as_string();
         let opts = SessionOptions {
             listen: Some(librqbit::ListenerOptions::default()),
@@ -1213,7 +1217,9 @@ pub fn selftest_local(file: &Path) -> Result<Vec<String>, String> {
     ));
     let pause_ok = engine.pause(&started.handle).is_ok();
     let resume_ok = engine.resume(&started.handle).is_ok();
-    lines.push(format!("SELFTEST local pause={pause_ok} resume={resume_ok}"));
+    lines.push(format!(
+        "SELFTEST local pause={pause_ok} resume={resume_ok}"
+    ));
     if body > 0 && header.contains("206") {
         lines.push("SELFTEST PASS".into());
         Ok(lines)

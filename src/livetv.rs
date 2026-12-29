@@ -193,7 +193,9 @@ pub fn xtream_epg_url(server: &str, user: &str, pass: &str) -> String {
 }
 
 /// Parse get_live_categories -> id -> name.
-pub fn parse_xtream_categories(json: &str) -> Result<std::collections::HashMap<String, String>, String> {
+pub fn parse_xtream_categories(
+    json: &str,
+) -> Result<std::collections::HashMap<String, String>, String> {
     let v: serde_json::Value =
         serde_json::from_str(json).map_err(|_| "Xtream categories: bad answer".to_string())?;
     let mut map = std::collections::HashMap::new();
@@ -201,7 +203,11 @@ pub fn parse_xtream_categories(json: &str) -> Result<std::collections::HashMap<S
         for row in rows {
             let id = row
                 .get("category_id")
-                .map(|i| i.as_str().map(|s| s.to_string()).unwrap_or_else(|| i.to_string()))
+                .map(|i| {
+                    i.as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| i.to_string())
+                })
                 .unwrap_or_default();
             let name = row
                 .get("category_name")
@@ -234,15 +240,27 @@ pub fn parse_xtream_streams(
     for row in rows {
         let id = row
             .get("stream_id")
-            .map(|i| i.as_str().map(|s| s.to_string()).unwrap_or_else(|| i.to_string()))
+            .map(|i| {
+                i.as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| i.to_string())
+            })
             .unwrap_or_default();
-        let name = row.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        let name = row
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string();
         if id.is_empty() || name.is_empty() {
             continue;
         }
         let cat_id = row
             .get("category_id")
-            .map(|i| i.as_str().map(|s| s.to_string()).unwrap_or_else(|| i.to_string()))
+            .map(|i| {
+                i.as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| i.to_string())
+            })
             .unwrap_or_default();
         out.push(Channel {
             name,
@@ -286,7 +304,14 @@ pub fn xmltv_time_ms(s: &str) -> Option<i64> {
         return None;
     }
     let num = |a: usize, b: usize| s.get(a..b)?.parse::<i64>().ok();
-    let (y, mo, d, h, mi, sec) = (num(0, 4)?, num(4, 6)?, num(6, 8)?, num(8, 10)?, num(10, 12)?, num(12, 14)?);
+    let (y, mo, d, h, mi, sec) = (
+        num(0, 4)?,
+        num(4, 6)?,
+        num(6, 8)?,
+        num(8, 10)?,
+        num(10, 12)?,
+        num(12, 14)?,
+    );
     // days from civil (Howard Hinnant's algorithm)
     let yy = if mo <= 2 { y - 1 } else { y };
     let era = if yy >= 0 { yy } else { yy - 399 } / 400;
@@ -326,8 +351,12 @@ pub fn parse_xmltv(text: &str) -> Epg {
         let Some(tag_end) = rest.find('>') else { break };
         let tag = &rest[..tag_end];
         let channel = attr(tag, "channel").unwrap_or_default();
-        let start_ms = attr(tag, "start").and_then(|s| xmltv_time_ms(&s)).unwrap_or(0);
-        let stop_ms = attr(tag, "stop").and_then(|s| xmltv_time_ms(&s)).unwrap_or(0);
+        let start_ms = attr(tag, "start")
+            .and_then(|s| xmltv_time_ms(&s))
+            .unwrap_or(0);
+        let stop_ms = attr(tag, "stop")
+            .and_then(|s| xmltv_time_ms(&s))
+            .unwrap_or(0);
         let body_end = rest.find("</programme>").unwrap_or(rest.len());
         let body = &rest[tag_end..body_end];
         let title = body
@@ -340,7 +369,12 @@ pub fn parse_xmltv(text: &str) -> Epg {
             })
             .unwrap_or_default();
         if !channel.is_empty() && start_ms > 0 {
-            epg.programmes.push(Programme { channel, title, start_ms, stop_ms });
+            epg.programmes.push(Programme {
+                channel,
+                title,
+                start_ms,
+                stop_ms,
+            });
         }
         rest = &rest[body_end.min(rest.len())..];
         if rest.is_empty() {
@@ -373,7 +407,10 @@ pub fn maybe_gunzip(bytes: &[u8]) -> Vec<u8> {
     if bytes.len() > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         use std::io::Read;
         let mut out = Vec::new();
-        if flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).is_ok() {
+        if flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut out)
+            .is_ok()
+        {
             return out;
         }
     }
@@ -444,10 +481,8 @@ mod tests {
             xtream_stream_url("http://srv.example:8080/", "u s", "p@ss", "42"),
             "http://srv.example:8080/live/u%20s/p%40ss/42.m3u8"
         );
-        let cats = parse_xtream_categories(
-            r#"[{"category_id":"1","category_name":"Greek"}]"#,
-        )
-        .unwrap();
+        let cats =
+            parse_xtream_categories(r#"[{"category_id":"1","category_name":"Greek"}]"#).unwrap();
         let chans = parse_xtream_streams(
             r#"[{"stream_id":42,"name":"ERT1","category_id":"1","stream_icon":"","epg_channel_id":"ert1.gr"}]"#,
             "http://srv.example:8080",
@@ -486,7 +521,10 @@ mod tests {
         assert_eq!(greek.len(), 1);
         let fav = visible(&p.channels, "Favourites", "", &favs);
         assert_eq!(fav.len(), 1);
-        assert_eq!(groups(&p.channels), vec!["Greek".to_string(), "News".to_string()]);
+        assert_eq!(
+            groups(&p.channels),
+            vec!["Greek".to_string(), "News".to_string()]
+        );
     }
 
     #[test]

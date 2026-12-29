@@ -1,0 +1,66 @@
+name: Feature request
+description: Suggest an improvement or a new capability.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the README's "What does not work yet" list first.
+        Known blockers (a +1 with your use case helps more than a
+        duplicate): Chromecast casting, Stremio server profiles/PIN,
+        skip-intro (no data source), Watch Together internet relay,
+        HDR passthrough, code signing, ANGLE presentation on RX 580.
+
+        Hard project rules: the app ships empty (no bundled keys,
+        accounts, channel lists or pirate addons), features needing a
+        key use your own key, and nothing is faked. Requests that need
+        extracted secrets or bundled pirated sources will be closed.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that the app makes hard or impossible today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should it behave? Which screen/key/setting?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds you use today, or how the reference apps / other clients handle it.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Home / discovery (Anime, Catalogue, For You)
+        - Detail / stream picker
+        - Player (playback, subtitles, previews, PiP)
+        - Account / library sync
+        - Addons
+        - Torrent / downloads
+        - Live TV
+        - Watch Together
+        - Casting (DLNA / Chromecast)
+        - Settings / i18n / gamepad
+        - Packaging (installer, signing, auto-update)
+        - Presentation / performance (PBO, GDI, ANGLE)
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked the README roadmap / known blockers and this is not already listed (or I am adding a use case to a known blocker).
+          required: true
+        - label: This does not require bundled keys/secrets, channel lists, or pirated sources.
+          required: true

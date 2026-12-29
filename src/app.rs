@@ -12,29 +12,34 @@ use std::sync::mpsc::Sender;
 use crate::account::User;
 use crate::addon::{Meta, Stream, Subtitle, Video};
 use crate::addons::{AddonSource, Addons, InstalledAddon};
-use crate::input::TextField;
-use crate::library::{Library, LibraryItem};
-use crate::net::{self, NetEvent, SyncBundle};
-use crate::ranking::{self, StreamClass, StreamFacts};
 use crate::cast::CastDevice;
 use crate::discover::{DiscoverFilter, DiscoverMode, SortMode};
+use crate::downloads::{DirectOutcome, DirectProgress, DownloadItem, DownloadKind, DownloadState};
 use crate::i18n::tr;
+use crate::input::TextField;
+use crate::library::{Library, LibraryItem};
 use crate::livetv::{Channel, Epg, TvConfig, TvSource};
+use crate::net::{self, NetEvent, SyncBundle};
+use crate::player::Player;
+use crate::ranking::{self, StreamClass, StreamFacts};
 use crate::recommendations::ServiceKeys;
 use crate::settings::Settings;
-use crate::watchtogether::{Correction, Session as WtSession, SyncMsg};
-use crate::downloads::{
-    DirectOutcome, DirectProgress, DownloadItem, DownloadKind, DownloadState,
-};
-use crate::player::Player;
-use crate::torrent::{StartedTorrent, TorrentEngine, TorrentRequest, TorrentStatsView};
 use crate::text::FontWeight;
+use crate::torrent::{StartedTorrent, TorrentEngine, TorrentRequest, TorrentStatsView};
 use crate::ui::{Color, Rect, Renderer, Spring, BG, BLACK, WHITE};
+use crate::watchtogether::{Correction, Session as WtSession, SyncMsg};
 
 pub const TEST_STREAM: &str = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 
 const TABS: [&str; 8] = [
-    "Home", "Shows", "Movies", "Anime", "Catalogue", "Live TV", "For You", "My List",
+    "Home",
+    "Shows",
+    "Movies",
+    "Anime",
+    "Catalogue",
+    "Live TV",
+    "For You",
+    "My List",
 ];
 const MARGIN: f32 = 48.0;
 const BILLBOARD: Rect = Rect::new(48.0, 112.0, 1824.0, 825.0);
@@ -185,7 +190,8 @@ pub struct App {
     player_backdrop: Option<String>,
     chrome_idle: f32,
     pub viewport: (i32, i32, i32, i32),
-    get_proc: extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void,
+    get_proc:
+        extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char) -> *mut std::ffi::c_void,
     get_proc_ctx: *mut std::ffi::c_void,
     pub status_line: String,
     cached_tab_rects: Vec<Rect>,
@@ -237,7 +243,8 @@ pub struct App {
     downloads_focus: usize,
     downloads_scroll: usize,
     magnet_field: TextField,
-    download_handles: std::collections::HashMap<String, (std::sync::Arc<TorrentEngine>, StartedTorrent)>,
+    download_handles:
+        std::collections::HashMap<String, (std::sync::Arc<TorrentEngine>, StartedTorrent)>,
     direct_progress: std::collections::HashMap<String, std::sync::Arc<DirectProgress>>,
     download_speeds: std::collections::HashMap<String, (u64, f32, f64)>,
     cast_overlay: bool,
@@ -315,6 +322,9 @@ pub struct App {
     settings_focus: usize,
     download_dir_field: TextField,
     update_status: Option<String>,
+    update_info: Option<crate::update::UpdateInfo>,
+    update_staged: Option<crate::update::StagedUpdate>,
+    update_downloading: bool,
     hdr_label: String,
     gamepad_status: String,
     pub pip_on: bool,
@@ -337,9 +347,30 @@ impl App {
             Row::new("Top Rated Movies"),
         ];
         // Live rows from the public Cinemeta addon.
-        net::fetch_catalog(client.clone(), tx.clone(), "continue", net::CINEMETA, "series", "top");
-        net::fetch_catalog(client.clone(), tx.clone(), "movies", net::CINEMETA, "movie", "top");
-        net::fetch_catalog(client.clone(), tx.clone(), "shows", net::CINEMETA, "series", "top");
+        net::fetch_catalog(
+            client.clone(),
+            tx.clone(),
+            "continue",
+            net::CINEMETA,
+            "series",
+            "top",
+        );
+        net::fetch_catalog(
+            client.clone(),
+            tx.clone(),
+            "movies",
+            net::CINEMETA,
+            "movie",
+            "top",
+        );
+        net::fetch_catalog(
+            client.clone(),
+            tx.clone(),
+            "shows",
+            net::CINEMETA,
+            "series",
+            "top",
+        );
         net::fetch_catalog(
             client.clone(),
             tx.clone(),
@@ -359,11 +390,7 @@ impl App {
         let (library, mut addons, restored) = if fixture {
             (Library::default(), Addons::default(), None)
         } else {
-            (
-                Library::load(),
-                Addons::load(),
-                load_session(),
-            )
+            (Library::load(), Addons::load(), load_session())
         };
         // Dev override seed: ORIGIN_STREAM_ADDON becomes a labelled
         // local addon instead of a parallel picker path.
@@ -505,7 +532,11 @@ impl App {
             discover_scroll: 0,
             discover_search_field: TextField::new(false, 80),
             discover_gen: 0,
-            tv_config: if fixture { TvConfig::default() } else { TvConfig::load() },
+            tv_config: if fixture {
+                TvConfig::default()
+            } else {
+                TvConfig::load()
+            },
             tv_channels: Vec::new(),
             tv_epg: Epg::default(),
             tv_loading: false,
@@ -521,7 +552,11 @@ impl App {
             tv_pass_field: TextField::new(true, 256),
             tv_epg_field: TextField::new(false, 4096),
             tv_gen: 0,
-            keys: if fixture { ServiceKeys::default() } else { ServiceKeys::load() },
+            keys: if fixture {
+                ServiceKeys::default()
+            } else {
+                ServiceKeys::load()
+            },
             foryou_metas: Vec::new(),
             foryou_loading: false,
             foryou_error: None,
@@ -542,10 +577,21 @@ impl App {
             wt_heartbeat: 0.0,
             wt_return_player: false,
             mylist_filter: 0,
-            settings: if fixture { Settings::default() } else { Settings::load() },
+            settings: if fixture {
+                Settings::default()
+            } else {
+                Settings::load()
+            },
             settings_focus: 0,
             download_dir_field: TextField::new(false, 1024),
             update_status: None,
+            update_info: None,
+            update_staged: if fixture {
+                None
+            } else {
+                crate::update::pending_update()
+            },
+            update_downloading: false,
             hdr_label: crate::display::hdr_state().label(),
             gamepad_status: String::new(),
             pip_on: false,
@@ -570,7 +616,8 @@ impl App {
                 app.settings.language = lang;
             }
         }
-        app.download_dir_field.set(&app.settings.download_dir.clone());
+        app.download_dir_field
+            .set(&app.settings.download_dir.clone());
         if !app.keys.tmdb_key.is_empty() {
             // Masked field shows bullets only; value never rendered.
             let k = app.keys.tmdb_key.clone();
@@ -635,8 +682,7 @@ impl App {
                 | Screen::ForYou
                 | Screen::WatchTogether
                 | Screen::Settings
-        )
-            && self.picker.is_none()
+        ) && self.picker.is_none()
     }
 
     fn persist_library(&self) {
@@ -779,7 +825,13 @@ impl App {
         });
         self.email_field.set("mock@example.com");
         let now = crate::storage::now_iso();
-        let mk = |id: &str, name: &str, type_: &str, removed: bool, temp: bool, offset: i64, dur: i64| {
+        let mk = |id: &str,
+                  name: &str,
+                  type_: &str,
+                  removed: bool,
+                  temp: bool,
+                  offset: i64,
+                  dur: i64| {
             LibraryItem {
                 raw: serde_json::json!({
                     "_id": id, "name": name, "type": type_,
@@ -794,13 +846,43 @@ impl App {
         };
         self.library.owner = Some("mock-user".into());
         self.library.items = vec![
-            mk("tt0903747", "Breaking Bad", "series", true, true, 1_400_000, 2_820_000),
-            mk("tt1160419", "Dune", "movie", false, false, 3_600_000, 9_300_000),
+            mk(
+                "tt0903747",
+                "Breaking Bad",
+                "series",
+                true,
+                true,
+                1_400_000,
+                2_820_000,
+            ),
+            mk(
+                "tt1160419",
+                "Dune",
+                "movie",
+                false,
+                false,
+                3_600_000,
+                9_300_000,
+            ),
             mk("tt0133093", "The Matrix", "movie", false, false, 0, 0),
-            mk("tt0944947", "Game of Thrones", "series", false, false, 900_000, 3_300_000),
+            mk(
+                "tt0944947",
+                "Game of Thrones",
+                "series",
+                false,
+                false,
+                900_000,
+                3_300_000,
+            ),
             mk("tt0816692", "Interstellar", "movie", false, false, 0, 0),
         ];
-        let desc = |url: &str, id: &str, name: &str, version: &str, resources: serde_json::Value, official: bool, protected: bool| {
+        let desc = |url: &str,
+                    id: &str,
+                    name: &str,
+                    version: &str,
+                    resources: serde_json::Value,
+                    official: bool,
+                    protected: bool| {
             InstalledAddon::from_descriptor(
                 serde_json::json!({
                     "transportUrl": url,
@@ -809,22 +891,59 @@ impl App {
                                  "idPrefixes": ["tt"], "catalogs": []},
                     "flags": {"official": official, "protected": protected}
                 }),
-                if official { AddonSource::Account } else { AddonSource::Local },
+                if official {
+                    AddonSource::Account
+                } else {
+                    AddonSource::Local
+                },
             )
             .unwrap()
         };
         self.addons.installed = vec![
-            desc("https://v3-cinemeta.strem.io/manifest.json", "com.linvo.cinemeta", "Cinemeta", "3.0.0",
-                 serde_json::json!(["catalog", {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt"]}]), true, true),
-            desc("https://watchhub.strem.io/manifest.json", "org.stremio.watchhub", "WatchHub", "1.0.0",
-                 serde_json::json!(["stream"]), true, false),
-            desc("https://mock-streams.example/manifest.json", "com.example.mockstreams", "Mock Streams (fixture)", "2.1.0",
-                 serde_json::json!(["stream"]), false, false),
-            desc("https://mock-subs.example/manifest.json", "com.example.mocksubs", "Mock Subtitles (fixture)", "1.4.2",
-                 serde_json::json!(["subtitles"]), false, false),
+            desc(
+                "https://v3-cinemeta.strem.io/manifest.json",
+                "com.linvo.cinemeta",
+                "Cinemeta",
+                "3.0.0",
+                serde_json::json!(["catalog", {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt"]}]),
+                true,
+                true,
+            ),
+            desc(
+                "https://watchhub.strem.io/manifest.json",
+                "org.stremio.watchhub",
+                "WatchHub",
+                "1.0.0",
+                serde_json::json!(["stream"]),
+                true,
+                false,
+            ),
+            desc(
+                "https://mock-streams.example/manifest.json",
+                "com.example.mockstreams",
+                "Mock Streams (fixture)",
+                "2.1.0",
+                serde_json::json!(["stream"]),
+                false,
+                false,
+            ),
+            desc(
+                "https://mock-subs.example/manifest.json",
+                "com.example.mocksubs",
+                "Mock Subtitles (fixture)",
+                "1.4.2",
+                serde_json::json!(["subtitles"]),
+                false,
+                false,
+            ),
         ];
         // Phase 2 fixture: downloads list + torrent buffering stats.
-        let dl = |id: &str, title: &str, kind: DownloadKind, state: DownloadState, total: u64, done: u64| DownloadItem {
+        let dl = |id: &str,
+                  title: &str,
+                  kind: DownloadKind,
+                  state: DownloadState,
+                  total: u64,
+                  done: u64| DownloadItem {
             id: id.into(),
             title: title.into(),
             kind,
@@ -848,9 +967,30 @@ impl App {
             created_ms: 0,
         };
         self.downloads = vec![
-            dl("mock-1", "Big Buck Bunny 1080p (torrent)", DownloadKind::Torrent, DownloadState::Downloading, 276_000_000, 174_000_000),
-            dl("mock-2", "Sintel 1080p (direct)", DownloadKind::Direct, DownloadState::Paused, 888_000_000, 402_000_000),
-            dl("mock-3", "Tears of Steel 720p", DownloadKind::Torrent, DownloadState::Done, 640_000_000, 640_000_000),
+            dl(
+                "mock-1",
+                "Big Buck Bunny 1080p (torrent)",
+                DownloadKind::Torrent,
+                DownloadState::Downloading,
+                276_000_000,
+                174_000_000,
+            ),
+            dl(
+                "mock-2",
+                "Sintel 1080p (direct)",
+                DownloadKind::Direct,
+                DownloadState::Paused,
+                888_000_000,
+                402_000_000,
+            ),
+            dl(
+                "mock-3",
+                "Tears of Steel 720p",
+                DownloadKind::Torrent,
+                DownloadState::Done,
+                640_000_000,
+                640_000_000,
+            ),
         ];
         self.torrent_mock_stats = Some(TorrentStatsView {
             state: "live".into(),
@@ -871,7 +1011,9 @@ impl App {
             id: id.into(),
             type_: type_.into(),
             name: name.into(),
-            poster: Some(format!("https://images.metahub.space/poster/medium/{id}/img")),
+            poster: Some(format!(
+                "https://images.metahub.space/poster/medium/{id}/img"
+            )),
             background: Some(format!(
                 "https://images.metahub.space/background/medium/{id}/img"
             )),
@@ -881,8 +1023,7 @@ impl App {
             ..Default::default()
         };
         self.discover_mode = DiscoverMode::Anime;
-        self.discover_sources =
-            crate::discover::sources_for(DiscoverMode::Anime, &self.addons);
+        self.discover_sources = crate::discover::sources_for(DiscoverMode::Anime, &self.addons);
         self.discover_metas = vec![
             grid_meta("tt2560140", "Attack on Titan", "series", "2013", "9.1"),
             grid_meta("tt9335498", "Demon Slayer", "series", "2019", "8.6"),
@@ -891,7 +1032,13 @@ impl App {
             grid_meta("tt5311514", "Your Name", "movie", "2016", "8.4"),
             grid_meta("tt12343534", "Jujutsu Kaisen", "series", "2020", "8.5"),
             grid_meta("tt0877057", "Death Note", "series", "2006", "8.9"),
-            grid_meta("tt1355642", "Fullmetal Alchemist: Brotherhood", "series", "2009", "9.1"),
+            grid_meta(
+                "tt1355642",
+                "Fullmetal Alchemist: Brotherhood",
+                "series",
+                "2009",
+                "9.1",
+            ),
         ];
         self.foryou_genres = vec!["Drama".into(), "Sci-Fi".into()];
         self.foryou_metas = vec![
@@ -935,8 +1082,7 @@ impl App {
                 stop_ms: now_ms + 7_200_000,
             },
         ];
-        self.wt_status =
-            "Room 192.168.1.5-54321-1234 (mock) · waiting for guest…".into();
+        self.wt_status = "Room 192.168.1.5-54321-1234 (mock) · waiting for guest…".into();
         self.cast_devices = vec![CastDevice {
             name: "Living Room TV (mock)".into(),
             location: "http://192.168.1.50:49152/description.xml".into(),
@@ -968,7 +1114,12 @@ impl App {
             name: "Breaking Bad".into(),
             ..Default::default()
         };
-        let choice = |source: &str, label: &str, action: ChoiceAction, quality: u32, seeders: Option<u64>, size: Option<u64>| {
+        let choice = |source: &str,
+                      label: &str,
+                      action: ChoiceAction,
+                      quality: u32,
+                      seeders: Option<u64>,
+                      size: Option<u64>| {
             let facts = StreamFacts {
                 class: Some(match &action {
                     ChoiceAction::Direct(_) => StreamClass::Direct,
@@ -993,12 +1144,60 @@ impl App {
         };
         let gb = 1_073_741_824u64;
         let mut choices = vec![
-            choice("Mock Streams", "Breaking.Bad.S01E01.2160p.WEB-DL HDR", ChoiceAction::Direct("https://mock.example/v2160.mkv".into()), 2160, Some(412), Some(6 * gb)),
-            choice("Mock Streams", "Breaking.Bad.S01E01.1080p.WEB-DL", ChoiceAction::Direct("https://mock.example/v1080.mkv".into()), 1080, Some(1204), Some(2 * gb)),
-            choice("Second Addon", "Breaking Bad 720p x264", ChoiceAction::Direct("https://mock.example/v720.mkv".into()), 720, Some(89), Some(gb / 2)),
-            choice("Torrent Addon", "Breaking.Bad.S01E01.1080p.BluRay", ChoiceAction::Torrent(TorrentRequest { info_hash: "0123456789abcdef0123456789abcdef01234567".into(), file_idx: Some(0), trackers: Vec::new(), name: None, initial_peers: Vec::new() }), 1080, Some(2310), Some(3 * gb)),
-            choice("WatchHub", "Netflix · provider page", ChoiceAction::External("https://mock.example/provider".into()), 0, None, None),
-            choice("Origin", "Test stream (public sample, not this title)", ChoiceAction::Test, 0, None, None),
+            choice(
+                "Mock Streams",
+                "Breaking.Bad.S01E01.2160p.WEB-DL HDR",
+                ChoiceAction::Direct("https://mock.example/v2160.mkv".into()),
+                2160,
+                Some(412),
+                Some(6 * gb),
+            ),
+            choice(
+                "Mock Streams",
+                "Breaking.Bad.S01E01.1080p.WEB-DL",
+                ChoiceAction::Direct("https://mock.example/v1080.mkv".into()),
+                1080,
+                Some(1204),
+                Some(2 * gb),
+            ),
+            choice(
+                "Second Addon",
+                "Breaking Bad 720p x264",
+                ChoiceAction::Direct("https://mock.example/v720.mkv".into()),
+                720,
+                Some(89),
+                Some(gb / 2),
+            ),
+            choice(
+                "Torrent Addon",
+                "Breaking.Bad.S01E01.1080p.BluRay",
+                ChoiceAction::Torrent(TorrentRequest {
+                    info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+                    file_idx: Some(0),
+                    trackers: Vec::new(),
+                    name: None,
+                    initial_peers: Vec::new(),
+                }),
+                1080,
+                Some(2310),
+                Some(3 * gb),
+            ),
+            choice(
+                "WatchHub",
+                "Netflix · provider page",
+                ChoiceAction::External("https://mock.example/provider".into()),
+                0,
+                None,
+                None,
+            ),
+            choice(
+                "Origin",
+                "Test stream (public sample, not this title)",
+                ChoiceAction::Test,
+                0,
+                None,
+                None,
+            ),
         ];
         choices.sort_by_key(|c| std::cmp::Reverse(c.score));
         self.picker = Some(Picker {
@@ -1013,8 +1212,24 @@ impl App {
             focus: 0,
             scroll: 0,
             subtitles: vec![
-                ("Mock Subtitles".into(), Subtitle { id: "1".into(), url: "https://mock.example/en.srt".into(), lang: "eng".into(), label: Some("English".into()) }),
-                ("Mock Subtitles".into(), Subtitle { id: "2".into(), url: "https://mock.example/el.srt".into(), lang: "ell".into(), label: Some("Greek".into()) }),
+                (
+                    "Mock Subtitles".into(),
+                    Subtitle {
+                        id: "1".into(),
+                        url: "https://mock.example/en.srt".into(),
+                        lang: "eng".into(),
+                        label: Some("English".into()),
+                    },
+                ),
+                (
+                    "Mock Subtitles".into(),
+                    Subtitle {
+                        id: "2".into(),
+                        url: "https://mock.example/el.srt".into(),
+                        lang: "ell".into(),
+                        label: Some("Greek".into()),
+                    },
+                ),
             ],
             subs_pending: 0,
         });
@@ -1081,7 +1296,12 @@ impl App {
                     }
                 }
             }
-            NetEvent::Streams { gen, id, source, result } => {
+            NetEvent::Streams {
+                gen,
+                id,
+                source,
+                result,
+            } => {
                 if let Some(picker) = &mut self.picker {
                     // Generation + request-id guard: episode results
                     // land, stale reopen results do not.
@@ -1109,7 +1329,11 @@ impl App {
                     }
                 }
             }
-            NetEvent::Subtitles { gen, source, result } => {
+            NetEvent::Subtitles {
+                gen,
+                source,
+                result,
+            } => {
                 if let Some(picker) = &mut self.picker {
                     if picker.gen == gen {
                         picker.subs_pending = picker.subs_pending.saturating_sub(1);
@@ -1169,7 +1393,8 @@ impl App {
                         Ok(descriptors) => {
                             self.addons.apply_account_collection(descriptors);
                             self.persist_addons();
-                            self.addons_status = Some("Addon list synced with your account.".into());
+                            self.addons_status =
+                                Some("Addon list synced with your account.".into());
                         }
                         Err(msg) => {
                             self.addons_status = Some(format!(
@@ -1179,11 +1404,14 @@ impl App {
                     }
                 }
             }
-            NetEvent::ManifestFetch { gen, transport_url, result } => {
+            NetEvent::ManifestFetch {
+                gen,
+                transport_url,
+                result,
+            } => {
                 if gen == self.gen {
-                    match result.and_then(|raw| {
-                        InstalledAddon::from_manifest(&transport_url, raw)
-                    }) {
+                    match result.and_then(|raw| InstalledAddon::from_manifest(&transport_url, raw))
+                    {
                         Ok(addon) => {
                             let name = addon.manifest.name.clone();
                             if self.signed_in() && !self.fixture {
@@ -1251,7 +1479,11 @@ impl App {
                 });
                 self.preview_cache.insert(id, url);
             }
-            NetEvent::Discover { gen, append, result } => {
+            NetEvent::Discover {
+                gen,
+                append,
+                result,
+            } => {
                 if gen == self.discover_gen {
                     self.discover_loading = false;
                     match result {
@@ -1268,10 +1500,7 @@ impl App {
                                 server_searched,
                             );
                             if append {
-                                crate::discover::merge_pages(
-                                    &mut self.discover_metas,
-                                    refined,
-                                );
+                                crate::discover::merge_pages(&mut self.discover_metas, refined);
                             } else {
                                 self.discover_metas = refined;
                                 self.discover_focus = 0;
@@ -1292,8 +1521,7 @@ impl App {
                             self.tv_epg = epg;
                             self.tv_focus = 0;
                             self.tv_scroll = 0;
-                            self.tv_error =
-                                if note.is_empty() { None } else { Some(note) };
+                            self.tv_error = if note.is_empty() { None } else { Some(note) };
                         }
                         Err(e) => self.tv_error = Some(e),
                     }
@@ -1323,8 +1551,7 @@ impl App {
                     self.open_detail(meta);
                 } else {
                     self.toast(
-                        "TMDB has no IMDb id for this title, so addons cannot play it yet"
-                            .into(),
+                        "TMDB has no IMDb id for this title, so addons cannot play it yet".into(),
                     );
                     self.open_detail(meta);
                 }
@@ -1374,8 +1601,7 @@ impl App {
                         }
                         TraktPoll::Expired => {
                             self.trakt_device_code = None;
-                            self.trakt_status =
-                                Some("Trakt code expired — connect again.".into());
+                            self.trakt_status = Some("Trakt code expired — connect again.".into());
                         }
                         TraktPoll::Pending => {}
                     }
@@ -1384,19 +1610,38 @@ impl App {
             NetEvent::UpdateCheck { result } => match result {
                 Ok(info) if info.newer => {
                     self.update_status = Some(format!(
-                        "Origin {} is available: {}",
-                        info.latest, info.url
+                        "Origin {} available — open Settings and press Enter on Check for updates to download (SHA-256 verified)",
+                        info.latest
                     ));
                     self.toast(format!("Update available: Origin {}", info.latest));
+                    self.update_info = Some(info);
                 }
                 Ok(info) => {
                     self.update_status =
                         Some(format!("You are on the latest release ({}).", info.latest));
+                    self.update_info = Some(info);
                 }
                 Err(e) => {
                     self.update_status = Some(format!("Update check: {e}"));
                 }
             },
+            NetEvent::UpdateDownloaded { result } => {
+                self.update_downloading = false;
+                match result {
+                    Ok(staged) => {
+                        self.update_status = Some(format!(
+                            "Origin {} downloaded and verified — press Enter again to install and restart",
+                            staged.version
+                        ));
+                        self.toast(format!("Update {} ready to install", staged.version));
+                        self.update_staged = Some(staged);
+                    }
+                    Err(e) => {
+                        self.update_status = Some(format!("Update download: {e}"));
+                        self.toast("Update download failed — see Settings".into());
+                    }
+                }
+            }
             NetEvent::Image { url, result } => match result {
                 Ok(img) => {
                     renderer.upload_image(&url, img.width, img.height, &img.rgba);
@@ -1571,7 +1816,14 @@ impl App {
             }
             ChoiceAction::Test => {
                 self.picker = None;
-                self.start_playback(&meta, episode, title, TEST_STREAM, "Test stream".into(), subs);
+                self.start_playback(
+                    &meta,
+                    episode,
+                    title,
+                    TEST_STREAM,
+                    "Test stream".into(),
+                    subs,
+                );
             }
             ChoiceAction::External(url) => {
                 open_external(&url);
@@ -1660,10 +1912,7 @@ impl App {
     fn player_screenshot(&mut self) {
         let dir = crate::torrent::downloads_dir().join("screenshots");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!(
-            "origin-{}.png",
-            crate::storage::now_epoch_ms()
-        ));
+        let path = dir.join(format!("origin-{}.png", crate::storage::now_epoch_ms()));
         match &self.player {
             Some(p) => match p.screenshot_to_file(&path.to_string_lossy()) {
                 Ok(()) => self.toast(format!("Screenshot saved to {}", path.display())),
@@ -1929,9 +2178,8 @@ impl App {
 
     fn add_direct_download(&mut self, title: String, url: String, label: &str) {
         let dir = crate::torrent::downloads_dir();
-        let filename = crate::downloads::sanitize_filename(
-            label.rsplit(['/', '\\']).next().unwrap_or(label),
-        );
+        let filename =
+            crate::downloads::sanitize_filename(label.rsplit(['/', '\\']).next().unwrap_or(label));
         let filename = if filename.contains('.') {
             filename
         } else {
@@ -2133,10 +2381,11 @@ impl App {
                             }
                         }
                         // speed estimate
-                        let entry = self
-                            .download_speeds
-                            .entry(item.id.clone())
-                            .or_insert((item.downloaded_bytes, 0.0, 0.0));
+                        let entry = self.download_speeds.entry(item.id.clone()).or_insert((
+                            item.downloaded_bytes,
+                            0.0,
+                            0.0,
+                        ));
                         entry.1 += dt;
                         if entry.1 >= 1.0 {
                             let delta = item.downloaded_bytes.saturating_sub(entry.0);
@@ -2154,10 +2403,11 @@ impl App {
                         if total > 0 {
                             item.total_bytes = total;
                         }
-                        let entry = self
-                            .download_speeds
-                            .entry(item.id.clone())
-                            .or_insert((item.downloaded_bytes, 0.0, 0.0));
+                        let entry = self.download_speeds.entry(item.id.clone()).or_insert((
+                            item.downloaded_bytes,
+                            0.0,
+                            0.0,
+                        ));
                         entry.1 += dt;
                         if entry.1 >= 1.0 {
                             let delta = item.downloaded_bytes.saturating_sub(entry.0);
@@ -2344,8 +2594,7 @@ impl App {
                     return;
                 }
             }
-        } else if self.player_url.starts_with("http://")
-            || self.player_url.starts_with("https://")
+        } else if self.player_url.starts_with("http://") || self.player_url.starts_with("https://")
         {
             (
                 self.player_url.clone(),
@@ -2382,12 +2631,13 @@ impl App {
         std::thread::spawn(move || {
             let action = action_owned;
             let result = match action.as_str() {
-                "pause" => crate::cast::cast_pause(&client, &device)
-                    .map(|_| "Cast paused".to_string()),
-                "resume" => crate::cast::cast_resume(&client, &device)
-                    .map(|_| "Cast resumed".to_string()),
-                _ => crate::cast::cast_stop(&client, &device)
-                    .map(|_| "Cast stopped".to_string()),
+                "pause" => {
+                    crate::cast::cast_pause(&client, &device).map(|_| "Cast paused".to_string())
+                }
+                "resume" => {
+                    crate::cast::cast_resume(&client, &device).map(|_| "Cast resumed".to_string())
+                }
+                _ => crate::cast::cast_stop(&client, &device).map(|_| "Cast stopped".to_string()),
             };
             let _ = tx.send(NetEvent::CastResult { gen, result });
         });
@@ -2464,9 +2714,7 @@ impl App {
             }
             // Still resting / moving: keep an existing card preview
             // only while the same card stays hovered.
-            if self.preview_meta_id.is_some()
-                && self.hover_card.is_some()
-                && self.hover_since < 1.2
+            if self.preview_meta_id.is_some() && self.hover_card.is_some() && self.hover_since < 1.2
             {
                 return;
             }
@@ -2523,9 +2771,7 @@ impl App {
                 }
             }
             None => {
-                if self.preview_requested.insert(meta.id.clone())
-                    && !meta.type_.is_empty()
-                {
+                if self.preview_requested.insert(meta.id.clone()) && !meta.type_.is_empty() {
                     net::fetch_preview_meta(
                         self.client.clone(),
                         self.tx.clone(),
@@ -2556,12 +2802,7 @@ impl App {
             item.raw["temp"] = serde_json::Value::Bool(true);
             self.library.items.push(item);
         }
-        if let Some(item) = self
-            .library
-            .items
-            .iter_mut()
-            .find(|i| i.id() == id)
-        {
+        if let Some(item) = self.library.items.iter_mut().find(|i| i.id() == id) {
             item.record_progress(
                 video_id.as_deref(),
                 (pos * 1000.0) as i64,
@@ -2589,7 +2830,11 @@ impl App {
     }
 
     fn toggle_watched(&mut self, meta: &Meta) {
-        let watched = !self.library.get(&meta.id).map(|i| i.is_watched()).unwrap_or(false);
+        let watched = !self
+            .library
+            .get(&meta.id)
+            .map(|i| i.is_watched())
+            .unwrap_or(false);
         if self.library.get(&meta.id).is_none() {
             self.library.items.push(LibraryItem::from_meta(meta));
         }
@@ -2598,7 +2843,14 @@ impl App {
         }
         self.persist_library();
         self.push_item(&meta.id);
-        self.toast(if watched { "Marked as watched" } else { "Marked as unwatched" }.into());
+        self.toast(
+            if watched {
+                "Marked as watched"
+            } else {
+                "Marked as unwatched"
+            }
+            .into(),
+        );
     }
 
     fn install_addon_from_field(&mut self) {
@@ -2635,7 +2887,13 @@ impl App {
             self.addons_status = Some(format!("Removing {name} from your account…"));
             let gen = self.next_gen();
             if let Some(key) = self.auth_key.clone() {
-                net::addon_account_remove(self.client.clone(), self.tx.clone(), gen, key, transport);
+                net::addon_account_remove(
+                    self.client.clone(),
+                    self.tx.clone(),
+                    gen,
+                    key,
+                    transport,
+                );
             }
         } else {
             self.addons.remove_local(&transport);
@@ -2643,7 +2901,6 @@ impl App {
             self.addons_status = Some(format!("{name} removed from this device."));
         }
     }
-
 
     // ---- Phase 3: discover / live tv / for you / watch together ----
 
@@ -2805,7 +3062,10 @@ impl App {
 
     fn tv_play(&mut self, channel: Channel) {
         let meta = Meta {
-            id: channel.tvg_id.clone().unwrap_or_else(|| channel.name.clone()),
+            id: channel
+                .tvg_id
+                .clone()
+                .unwrap_or_else(|| channel.name.clone()),
             type_: "tv".into(),
             name: channel.name.clone(),
             poster: channel.logo.clone(),
@@ -2856,9 +3116,8 @@ impl App {
 
     fn refresh_foryou(&mut self) {
         if self.keys.tmdb_key.trim().is_empty() {
-            self.foryou_error = Some(
-                "Add your own TMDB API key below — Origin ships without one.".into(),
-            );
+            self.foryou_error =
+                Some("Add your own TMDB API key below — Origin ships without one.".into());
             return;
         }
         if self.fixture {
@@ -3012,7 +3271,9 @@ impl App {
                 }
             }
         }
-        let Some(session) = &self.wt_session else { return };
+        let Some(session) = &self.wt_session else {
+            return;
+        };
         self.wt_heartbeat += dt;
         if self.wt_heartbeat >= 2.0 {
             self.wt_heartbeat = 0.0;
@@ -3086,18 +3347,47 @@ impl App {
             }
             1 => self.settings.cycle_cache(),
             2 => {
-                self.settings.download_dir =
-                    self.download_dir_field.value().trim().to_string();
+                self.settings.download_dir = self.download_dir_field.value().trim().to_string();
                 self.toast("Download folder saved".into());
             }
             3 => {
-                self.settings.language =
-                    if self.settings.language == "el" { "en" } else { "el" }.to_string();
+                self.settings.language = if self.settings.language == "el" {
+                    "en"
+                } else {
+                    "el"
+                }
+                .to_string();
             }
             4 => {
-                self.settings.check_updates = !self.settings.check_updates;
-                if self.settings.check_updates {
-                    net::check_update(self.client.clone(), self.tx.clone());
+                // Update row: staged -> install+restart; newer ->
+                // download+verify; otherwise toggle the check opt-out.
+                // Left/Right also toggles (see key handler).
+                if let Some(staged) = self.update_staged.clone() {
+                    match crate::update::apply_and_restart(&staged) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            self.update_status = Some(e.clone());
+                            self.toast(e);
+                        }
+                    }
+                } else if self.update_downloading {
+                    self.toast("Update is downloading…".into());
+                } else if let Some(info) = self.update_info.clone().filter(|i| i.newer) {
+                    if info.asset.is_some() {
+                        self.update_downloading = true;
+                        self.update_status = Some(format!("Downloading Origin {}…", info.latest));
+                        net::download_update(self.client.clone(), self.tx.clone(), info);
+                    } else {
+                        self.update_status = Some(format!(
+                            "Origin {} has no Windows asset yet: {}",
+                            info.latest, info.url
+                        ));
+                    }
+                } else {
+                    self.settings.check_updates = !self.settings.check_updates;
+                    if self.settings.check_updates {
+                        net::check_update(self.client.clone(), self.tx.clone());
+                    }
                 }
             }
             5 => {
@@ -3328,9 +3618,7 @@ impl App {
                 Key::Enter => {
                     if self.search_results.is_empty() {
                         self.submit_search();
-                    } else if let Some(m) =
-                        self.search_results.get(self.search_focus).cloned()
-                    {
+                    } else if let Some(m) = self.search_results.get(self.search_focus).cloned() {
                         self.open_detail(m);
                     }
                 }
@@ -3356,15 +3644,11 @@ impl App {
                     }
                 }
                 Key::Enter => {
-                    if self.discover_search_field.value().trim()
-                        != self.discover_filter.search
-                    {
+                    if self.discover_search_field.value().trim() != self.discover_filter.search {
                         self.discover_filter.search =
                             self.discover_search_field.value().trim().to_string();
                         self.fetch_discover(false);
-                    } else if let Some(m) =
-                        self.discover_metas.get(self.discover_focus).cloned()
-                    {
+                    } else if let Some(m) = self.discover_metas.get(self.discover_focus).cloned() {
                         self.open_detail(m);
                     }
                 }
@@ -3393,19 +3677,13 @@ impl App {
                         self.discover_scroll = self.discover_focus;
                     }
                 }
-                Key::Char('g') | Key::Char('G')
-                    if self.discover_search_field.is_empty() =>
-                {
+                Key::Char('g') | Key::Char('G') if self.discover_search_field.is_empty() => {
                     self.discover_cycle_genre();
                 }
-                Key::Char('y') | Key::Char('Y')
-                    if self.discover_search_field.is_empty() =>
-                {
+                Key::Char('y') | Key::Char('Y') if self.discover_search_field.is_empty() => {
                     self.discover_cycle_year();
                 }
-                Key::Char('o') | Key::Char('O')
-                    if self.discover_search_field.is_empty() =>
-                {
+                Key::Char('o') | Key::Char('O') if self.discover_search_field.is_empty() => {
                     self.discover_sort = self.discover_sort.next();
                     let metas = std::mem::take(&mut self.discover_metas);
                     self.discover_metas = crate::discover::refine(
@@ -3415,9 +3693,7 @@ impl App {
                         true,
                     );
                 }
-                Key::Char('l') | Key::Char('L')
-                    if self.discover_search_field.is_empty() =>
-                {
+                Key::Char('l') | Key::Char('L') if self.discover_search_field.is_empty() => {
                     self.fetch_discover(true);
                 }
                 other => {
@@ -3590,8 +3866,19 @@ impl App {
                     self.settings_action(idx);
                 }
                 Key::Left | Key::Right => {
-                    let idx = self.settings_focus;
-                    self.settings_action(idx);
+                    if self.settings_focus == 4 {
+                        // Opt-out toggle only; Enter downloads/installs.
+                        self.settings.check_updates = !self.settings.check_updates;
+                        if self.settings.check_updates {
+                            net::check_update(self.client.clone(), self.tx.clone());
+                        }
+                        if !self.fixture {
+                            self.settings.save();
+                        }
+                    } else {
+                        let idx = self.settings_focus;
+                        self.settings_action(idx);
+                    }
                 }
                 other => {
                     if self.settings_focus == 2 {
@@ -3843,10 +4130,38 @@ impl App {
             row.loaded = false;
             row.error = None;
         }
-        net::fetch_catalog(self.client.clone(), self.tx.clone(), "continue", net::CINEMETA, "series", "top");
-        net::fetch_catalog(self.client.clone(), self.tx.clone(), "movies", net::CINEMETA, "movie", "top");
-        net::fetch_catalog(self.client.clone(), self.tx.clone(), "shows", net::CINEMETA, "series", "top");
-        net::fetch_catalog(self.client.clone(), self.tx.clone(), "rated", net::CINEMETA, "movie", "imdbRating");
+        net::fetch_catalog(
+            self.client.clone(),
+            self.tx.clone(),
+            "continue",
+            net::CINEMETA,
+            "series",
+            "top",
+        );
+        net::fetch_catalog(
+            self.client.clone(),
+            self.tx.clone(),
+            "movies",
+            net::CINEMETA,
+            "movie",
+            "top",
+        );
+        net::fetch_catalog(
+            self.client.clone(),
+            self.tx.clone(),
+            "shows",
+            net::CINEMETA,
+            "series",
+            "top",
+        );
+        net::fetch_catalog(
+            self.client.clone(),
+            self.tx.clone(),
+            "rated",
+            net::CINEMETA,
+            "movie",
+            "imdbRating",
+        );
         self.toast("Retrying…".into());
     }
 
@@ -3872,7 +4187,10 @@ impl App {
             }
             (Focus::Card(0, _), &Key::Up) => self.focus = Focus::BillboardPlay,
             (Focus::Card(row, col), &Key::Up) => {
-                self.focus = Focus::Card(row - 1, col.min(self.rows[row - 1].metas.len().saturating_sub(1)));
+                self.focus = Focus::Card(
+                    row - 1,
+                    col.min(self.rows[row - 1].metas.len().saturating_sub(1)),
+                );
             }
             (Focus::Card(row, col), &Key::Down) => {
                 if row + 1 < self.rows.len() {
@@ -3920,9 +4238,7 @@ impl App {
             } else if card_x + CARD_W - cur > view_w {
                 target = card_x + CARD_W - view_w;
             }
-            let max_x = (MARGIN
-                + self.rows[row].metas.len() as f32 * (CARD_W + CARD_GAP)
-                - 1920.0
+            let max_x = (MARGIN + self.rows[row].metas.len() as f32 * (CARD_W + CARD_GAP) - 1920.0
                 + MARGIN)
                 .max(0.0);
             self.rows[row].scroll_x_target = target.clamp(0.0, max_x);
@@ -4089,8 +4405,11 @@ impl App {
                 }
             }
             Screen::MyList => {
-                let metas: Vec<Meta> =
-                    self.mylist_filtered().into_iter().map(|(m, _, _)| m).collect();
+                let metas: Vec<Meta> = self
+                    .mylist_filtered()
+                    .into_iter()
+                    .map(|(m, _, _)| m)
+                    .collect();
                 for (i, m) in metas.iter().enumerate().take(12) {
                     if search_card_rect(i).contains(x, y) {
                         self.mylist_focus = i;
@@ -4287,8 +4606,7 @@ impl App {
                 }
             }
             Screen::Home => {
-                if self.all_catalogs_failed()
-                    && Rect::new(760.0, 640.0, 400.0, 76.0).contains(x, y)
+                if self.all_catalogs_failed() && Rect::new(760.0, 640.0, 400.0, 76.0).contains(x, y)
                 {
                     self.retry_home();
                     return;
@@ -4347,10 +4665,7 @@ impl App {
                                             );
                                         } else if let Some(hash) = &t.info_hash {
                                             match TorrentRequest::from_stream(
-                                                hash,
-                                                t.file_idx,
-                                                &t.sources,
-                                                None,
+                                                hash, t.file_idx, &t.sources, None,
                                             ) {
                                                 Ok(req) => self.start_torrent_playback(
                                                     &m,
@@ -4379,9 +4694,7 @@ impl App {
                                     self.open_picker(m, ep.as_ref());
                                 }
                                 2 => self.toggle_my_list(&m),
-                                3 => self.toast(
-                                    "Ratings arrive in a later phase".into(),
-                                ),
+                                3 => self.toast("Ratings arrive in a later phase".into()),
                                 _ => self.toggle_watched(&m),
                             }
                         }
@@ -4391,7 +4704,8 @@ impl App {
                 if let Some(m) = self.detail.clone() {
                     for (i, ep) in m.videos.iter().enumerate() {
                         if episode_row_rect(i, self.episode_scroll).contains(x, y)
-                            && y > 640.0 && y < 884.0
+                            && y > 640.0
+                            && y < 884.0
                         {
                             self.open_picker(m.clone(), Some(ep));
                             return;
@@ -4449,7 +4763,11 @@ impl App {
     pub fn select_tab_for_screenshot(&mut self) {
         self.selected_tab = match self.screen {
             Screen::Discover => {
-                if self.discover_mode == DiscoverMode::Anime { 3 } else { 4 }
+                if self.discover_mode == DiscoverMode::Anime {
+                    3
+                } else {
+                    4
+                }
             }
             Screen::LiveTv => 5,
             Screen::ForYou => 6,
@@ -4485,8 +4803,7 @@ impl App {
             }
             2 => {
                 self.screen = Screen::Home;
-                self.scroll_y_target =
-                    (ROWS_Y + ROW_PITCH - 170.0).clamp(0.0, self.max_scroll());
+                self.scroll_y_target = (ROWS_Y + ROW_PITCH - 170.0).clamp(0.0, self.max_scroll());
             }
             3 => self.open_discover(DiscoverMode::Anime),
             4 => self.open_discover(DiscoverMode::Catalogue),
@@ -4592,8 +4909,16 @@ impl App {
             None
         };
         // button press/hover springs (underdamped = liquid settle)
-        let play_target = if self.pill_active(Focus::BillboardPlay) { 1.045 } else { 1.0 };
-        let more_target = if self.pill_active(Focus::BillboardMore) { 1.045 } else { 1.0 };
+        let play_target = if self.pill_active(Focus::BillboardPlay) {
+            1.045
+        } else {
+            1.0
+        };
+        let more_target = if self.pill_active(Focus::BillboardMore) {
+            1.045
+        } else {
+            1.0
+        };
         self.play_scale.update(play_target, dt, 260.0, 19.0);
         self.more_scale.update(more_target, dt, 260.0, 19.0);
 
@@ -4614,9 +4939,9 @@ impl App {
             tp.stats_clock += dt;
             if tp.stats_clock >= 0.5 {
                 tp.stats_clock = 0.0;
-                tp.stats = tp
-                    .engine
-                    .stats(&tp.started.handle, tp.started.file_id, tp.started.file_len);
+                tp.stats =
+                    tp.engine
+                        .stats(&tp.started.handle, tp.started.file_id, tp.started.file_len);
             }
             if tp.first_frame_secs.is_none() {
                 let playing = self
@@ -4717,8 +5042,7 @@ impl App {
             Screen::Player => {
                 renderer.begin(self.viewport, BLACK);
                 if let Some(p) = &self.player {
-                    let (fbo, tex) =
-                        renderer.ensure_video_target(self.viewport.2, self.viewport.3);
+                    let (fbo, tex) = renderer.ensure_video_target(self.viewport.2, self.viewport.3);
                     renderer.flush();
                     p.render(self.viewport.2, self.viewport.3, fbo);
                     renderer.draw_video(tex);
@@ -4742,7 +5066,15 @@ impl App {
             let w = renderer.text_width(label, 22.0, FontWeight::SemiBold) + 44.0;
             let rect = Rect::new(1920.0 - w - 32.0, 1004.0, w, 48.0);
             renderer.glass(rect, 24.0, Color::rgba(120, 60, 10, 190));
-            renderer.text(label, rect.x + 22.0, rect.y + 13.0, 22.0, FontWeight::SemiBold, WHITE, None);
+            renderer.text(
+                label,
+                rect.x + 22.0,
+                rect.y + 13.0,
+                22.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
         }
         if let Some((msg, ttl)) = &mut self.toast {
             *ttl -= dt;
@@ -4793,20 +5125,46 @@ impl App {
                     .unwrap_or(false);
             if !has {
                 let t = r.ellipsize(&meta.name, 28.0, FontWeight::SemiBold, rect.w - 40.0);
-                r.text(&t, rect.x + 20.0, rect.y + rect.h - 50.0, 28.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+                r.text(
+                    &t,
+                    rect.x + 20.0,
+                    rect.y + rect.h - 50.0,
+                    28.0,
+                    FontWeight::SemiBold,
+                    WHITE.alpha(0.85),
+                    None,
+                );
             }
             let title = r.ellipsize(&meta.name, 26.0, FontWeight::Medium, rect.w - 6.0);
-            r.text(&title, rect.x + 2.0, rect.y + rect.h + 10.0, 26.0, FontWeight::Medium, WHITE.alpha(if i == focus { 1.0 } else { 0.88 }), None);
+            r.text(
+                &title,
+                rect.x + 2.0,
+                rect.y + rect.h + 10.0,
+                26.0,
+                FontWeight::Medium,
+                WHITE.alpha(if i == focus { 1.0 } else { 0.88 }),
+                None,
+            );
             let sub = format!(
                 "{}{}{}",
                 meta.type_,
-                meta.year_label().map(|y| format!(" · {y}")).unwrap_or_default(),
+                meta.year_label()
+                    .map(|y| format!(" · {y}"))
+                    .unwrap_or_default(),
                 meta.imdb_rating
                     .as_ref()
                     .map(|v| format!(" · IMDb {v}"))
                     .unwrap_or_default()
             );
-            r.text(&sub, rect.x + 2.0, rect.y + rect.h + 42.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+            r.text(
+                &sub,
+                rect.x + 2.0,
+                rect.y + rect.h + 42.0,
+                22.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.5),
+                None,
+            );
         }
     }
 
@@ -4818,7 +5176,15 @@ impl App {
         );
         let shown = r.ellipsize(label, 24.0, FontWeight::SemiBold, rect.w - 36.0);
         let w = r.text_width(&shown, 24.0, FontWeight::SemiBold);
-        r.text(&shown, rect.x + (rect.w - w) / 2.0, rect.y + 15.0, 24.0, FontWeight::SemiBold, WHITE, None);
+        r.text(
+            &shown,
+            rect.x + (rect.w - w) / 2.0,
+            rect.y + 15.0,
+            24.0,
+            FontWeight::SemiBold,
+            WHITE,
+            None,
+        );
     }
 
     fn draw_discover_scene(&mut self, r: &mut Renderer) {
@@ -4830,7 +5196,15 @@ impl App {
         };
         r.text(title, MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
         if self.discover_loading {
-            r.text(self.t("Loading…"), 420.0, 140.0, 26.0, FontWeight::Medium, WHITE.alpha(0.7), None);
+            r.text(
+                self.t("Loading…"),
+                420.0,
+                140.0,
+                26.0,
+                FontWeight::Medium,
+                WHITE.alpha(0.7),
+                None,
+            );
         }
         if let Some(err) = self.discover_error.clone() {
             r.text_lh(
@@ -4914,7 +5288,15 @@ impl App {
     fn draw_livetv_scene(&mut self, r: &mut Renderer) {
         self.draw_backdrop(r);
         self.draw_top_bar_scene(r, true);
-        r.text(self.t("Live TV"), MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("Live TV"),
+            MARGIN,
+            124.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         let groups = self.tv_groups();
         let group = groups.get(self.tv_group_idx).cloned().unwrap_or_default();
         r.text(
@@ -4932,7 +5314,15 @@ impl App {
             None,
         );
         if self.tv_loading {
-            r.text(self.t("Loading…"), MARGIN, 280.0, 28.0, FontWeight::Medium, WHITE.alpha(0.75), None);
+            r.text(
+                self.t("Loading…"),
+                MARGIN,
+                280.0,
+                28.0,
+                FontWeight::Medium,
+                WHITE.alpha(0.75),
+                None,
+            );
         } else if self.tv_channels.is_empty() {
             r.text_lh(
                 "No channels yet.\nAdd your own M3U playlist URL/file or Xtream login on the right. \
@@ -4948,13 +5338,27 @@ impl App {
         }
         if let Some(err) = self.tv_error.clone() {
             let shown = r.ellipsize(&err, 23.0, FontWeight::Medium, 1040.0);
-            r.text(&shown, MARGIN, 1028.0, 23.0, FontWeight::Medium, Color::rgb(248, 113, 113), None);
+            r.text(
+                &shown,
+                MARGIN,
+                1028.0,
+                23.0,
+                FontWeight::Medium,
+                Color::rgb(248, 113, 113),
+                None,
+            );
         }
     }
 
     fn draw_livetv_glass(&mut self, r: &mut Renderer, dt: f32) {
         let search = self.tv_search_field.clone();
-        self.draw_field(r, tv_field_rect(0), &search, self.t("Search channels…"), self.tv_form_focus == 0);
+        self.draw_field(
+            r,
+            tv_field_rect(0),
+            &search,
+            self.t("Search channels…"),
+            self.tv_form_focus == 0,
+        );
         let visible = self.tv_visible();
         let now_ms = crate::storage::now_epoch_ms();
         for vis in 0..8 {
@@ -4962,11 +5366,23 @@ impl App {
             let Some(ch) = visible.get(i) else { break };
             let rect = tv_row_rect(vis);
             let focused = i == self.tv_focus && self.tv_form_focus == 0;
-            r.glass(rect, 18.0, Color::rgba(255, 255, 255, if focused { 46 } else { 22 }));
+            r.glass(
+                rect,
+                18.0,
+                Color::rgba(255, 255, 255, if focused { 46 } else { 22 }),
+            );
             let fav = self.tv_config.favourites.contains(&ch.fav_key());
             let name = format!("{}{}", if fav { "★ " } else { "" }, ch.name);
             let name = r.ellipsize(&name, 27.0, FontWeight::SemiBold, 560.0);
-            r.text(&name, rect.x + 28.0, rect.y + 10.0, 27.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &name,
+                rect.x + 28.0,
+                rect.y + 10.0,
+                27.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let mut sub = ch.group.clone();
             if let Some(tvg) = &ch.tvg_id {
                 let (now, next) = self.tv_epg.now_next(tvg, now_ms);
@@ -4978,12 +5394,28 @@ impl App {
                 }
             }
             let sub = r.ellipsize(&sub, 22.0, FontWeight::Regular, rect.w - 56.0);
-            r.text(&sub, rect.x + 28.0, rect.y + 44.0, 22.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+            r.text(
+                &sub,
+                rect.x + 28.0,
+                rect.y + 44.0,
+                22.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.6),
+                None,
+            );
         }
         // right panel: EPG for focused + add-source form
         let panel = Rect::new(1150.0, 188.0, 722.0, 772.0);
         r.glass(panel, 28.0, Color::rgba(16, 16, 22, 168));
-        r.text(self.t("Add source"), panel.x + 40.0, panel.y + 28.0, 32.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("Add source"),
+            panel.x + 40.0,
+            panel.y + 28.0,
+            32.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         let kind_label = ["M3U URL", "M3U file", "Xtream Codes"][self.tv_kind.min(2)];
         r.text(
             &format!("Type: {kind_label}  (K changes, Tab fields)"),
@@ -4995,27 +5427,53 @@ impl App {
             None,
         );
         let fields = [
-            (1usize, self.tv_url_field.clone(), match self.tv_kind {
-                1 => "M3U file path…",
-                2 => "Xtream server (http://host:port)…",
-                _ => "M3U playlist URL…",
-            }),
+            (
+                1usize,
+                self.tv_url_field.clone(),
+                match self.tv_kind {
+                    1 => "M3U file path…",
+                    2 => "Xtream server (http://host:port)…",
+                    _ => "M3U playlist URL…",
+                },
+            ),
             (2, self.tv_user_field.clone(), "Xtream username"),
             (3, self.tv_pass_field.clone(), "Xtream password"),
             (4, self.tv_epg_field.clone(), "EPG XMLTV URL (optional)"),
         ];
         for (idx, field, placeholder) in fields {
-            self.draw_field(r, tv_field_rect(idx), &field, placeholder, self.tv_form_focus == idx);
+            self.draw_field(
+                r,
+                tv_field_rect(idx),
+                &field,
+                placeholder,
+                self.tv_form_focus == idx,
+            );
         }
         let btn = tv_add_button_rect();
         r.glass(btn, 32.0, Color::rgba(74, 222, 128, 215));
         let label = self.t("Add source");
         let w = r.text_width(label, 28.0, FontWeight::SemiBold);
-        r.text(label, btn.x + (btn.w - w) / 2.0, btn.y + 18.0, 28.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+        r.text(
+            label,
+            btn.x + (btn.w - w) / 2.0,
+            btn.y + 18.0,
+            28.0,
+            FontWeight::SemiBold,
+            Color::rgb(12, 20, 14),
+            None,
+        );
         let mut y = btn.y + btn.h + 28.0;
         for source in self.tv_config.sources.iter().take(4) {
             let shown = r.ellipsize(&source.label(), 23.0, FontWeight::Regular, panel.w - 80.0);
-            r.text(&shown, panel.x + 40.0, y, 23.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+            r.text(
+                &shown,
+                panel.x + 40.0,
+                y,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.65),
+                None,
+            );
             y += 34.0;
         }
         r.text_lh(
@@ -5034,17 +5492,50 @@ impl App {
     fn draw_foryou_scene(&mut self, r: &mut Renderer) {
         self.draw_backdrop(r);
         self.draw_top_bar_scene(r, true);
-        r.text(self.t("For You"), MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("For You"),
+            MARGIN,
+            124.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         let why = if self.foryou_genres.is_empty() {
             "Recommendations from your library genres, via your own TMDB key.".to_string()
         } else {
             format!("Because you watch {}", self.foryou_genres.join(", "))
         };
-        r.text(&why, 360.0, 140.0, 25.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        r.text(
+            &why,
+            360.0,
+            140.0,
+            25.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.65),
+            None,
+        );
         if self.foryou_loading {
-            r.text("Asking TMDB…", MARGIN, 320.0, 28.0, FontWeight::Medium, WHITE.alpha(0.75), None);
+            r.text(
+                "Asking TMDB…",
+                MARGIN,
+                320.0,
+                28.0,
+                FontWeight::Medium,
+                WHITE.alpha(0.75),
+                None,
+            );
         } else if let Some(err) = self.foryou_error.clone() {
-            r.text_lh(&err, MARGIN, 320.0, 27.0, FontWeight::Regular, WHITE.alpha(0.8), Some(1500.0), 1.4);
+            r.text_lh(
+                &err,
+                MARGIN,
+                320.0,
+                27.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.8),
+                Some(1500.0),
+                1.4,
+            );
         } else if self.foryou_metas.is_empty() {
             r.text_lh(
                 if self.keys.tmdb_key.is_empty() {
@@ -5077,7 +5568,13 @@ impl App {
         }
         // TMDB row
         let tmdb = self.tmdb_field.clone();
-        self.draw_field(r, foryou_field_rect(1), &tmdb, self.t("Your TMDB API key"), self.settings_focus == 1);
+        self.draw_field(
+            r,
+            foryou_field_rect(1),
+            &tmdb,
+            self.t("Your TMDB API key"),
+            self.settings_focus == 1,
+        );
         for (rect, label) in [
             (foryou_save_rect(), self.t("Save key")),
             (foryou_refresh_rect(), self.t("Refresh")),
@@ -5085,13 +5582,33 @@ impl App {
         ] {
             r.glass(rect, 28.0, Color::rgba(74, 222, 128, 205));
             let w = r.text_width(label, 25.0, FontWeight::SemiBold);
-            r.text(label, rect.x + (rect.w - w) / 2.0, rect.y + 15.0, 25.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+            r.text(
+                label,
+                rect.x + (rect.w - w) / 2.0,
+                rect.y + 15.0,
+                25.0,
+                FontWeight::SemiBold,
+                Color::rgb(12, 20, 14),
+                None,
+            );
         }
         // Trakt row
         let tid = self.trakt_id_field.clone();
         let tsec = self.trakt_secret_field.clone();
-        self.draw_field(r, foryou_field_rect(2), &tid, "Trakt client ID (your app)", self.settings_focus == 2);
-        self.draw_field(r, foryou_field_rect(3), &tsec, "Trakt client secret", self.settings_focus == 3);
+        self.draw_field(
+            r,
+            foryou_field_rect(2),
+            &tid,
+            "Trakt client ID (your app)",
+            self.settings_focus == 2,
+        );
+        self.draw_field(
+            r,
+            foryou_field_rect(3),
+            &tsec,
+            "Trakt client secret",
+            self.settings_focus == 3,
+        );
         let status = if !self.keys.trakt_access_token.is_empty() {
             "Trakt connected — playback scrobbles.".to_string()
         } else {
@@ -5100,7 +5617,15 @@ impl App {
             })
         };
         let shown = r.ellipsize(&status, 22.0, FontWeight::Regular, 900.0);
-        r.text(&shown, MARGIN, 1036.0, 22.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        r.text(
+            &shown,
+            MARGIN,
+            1036.0,
+            22.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.65),
+            None,
+        );
         self.draw_top_bar_glass(r, dt);
     }
 
@@ -5112,7 +5637,15 @@ impl App {
     fn draw_watch_glass(&mut self, r: &mut Renderer, dt: f32) {
         let panel = Rect::new(460.0, 180.0, 1000.0, 720.0);
         r.glass(panel, 36.0, Color::rgba(16, 16, 22, 168));
-        r.text(self.t("Watch Together"), panel.x + 64.0, panel.y + 48.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("Watch Together"),
+            panel.x + 64.0,
+            panel.y + 48.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         r.text_lh(
             "Direct sync on your network (same Wi-Fi, LAN, Tailscale or VPN). \
              The host shares a room code; play, pause and seek stay in sync. \
@@ -5147,7 +5680,11 @@ impl App {
                 rect.y + 18.0,
                 28.0,
                 FontWeight::SemiBold,
-                if primary { Color::rgb(12, 20, 14) } else { WHITE },
+                if primary {
+                    Color::rgb(12, 20, 14)
+                } else {
+                    WHITE
+                },
                 None,
             );
         }
@@ -5186,7 +5723,15 @@ impl App {
     fn draw_settings_scene(&mut self, r: &mut Renderer) {
         self.draw_backdrop(r);
         self.draw_top_bar_scene(r, true);
-        r.text(self.t("Settings"), MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("Settings"),
+            MARGIN,
+            124.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
     }
 
     fn draw_settings_glass(&mut self, r: &mut Renderer, dt: f32) {
@@ -5219,24 +5764,45 @@ impl App {
                 self.t("Check for updates").to_string(),
                 format!(
                     "{} · {}",
-                    if self.settings.check_updates { self.t("On") } else { self.t("Off") },
-                    self.update_status
-                        .clone()
-                        .unwrap_or_else(|| "notify only, never silent install".into())
+                    if self.settings.check_updates {
+                        self.t("On")
+                    } else {
+                        self.t("Off")
+                    },
+                    self.update_status.clone().unwrap_or_else(|| {
+                        "verified download, install only when you press Enter".into()
+                    })
                 ),
             ),
-            (
-                self.t("Display / HDR").to_string(),
-                self.hdr_label.clone(),
-            ),
+            (self.t("Display / HDR").to_string(), self.hdr_label.clone()),
         ];
         for (i, (title, value)) in rows.iter().enumerate() {
             let rect = settings_row_rect(i);
             let focused = i == self.settings_focus || rect.contains(self.mouse.0, self.mouse.1);
-            r.glass(rect, 22.0, Color::rgba(255, 255, 255, if focused { 46 } else { 24 }));
-            r.text(title, rect.x + 36.0, rect.y + 16.0, 30.0, FontWeight::SemiBold, WHITE, None);
+            r.glass(
+                rect,
+                22.0,
+                Color::rgba(255, 255, 255, if focused { 46 } else { 24 }),
+            );
+            r.text(
+                title,
+                rect.x + 36.0,
+                rect.y + 16.0,
+                30.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let shown = r.ellipsize(value, 23.0, FontWeight::Regular, rect.w - 72.0);
-            r.text(&shown, rect.x + 36.0, rect.y + 56.0, 23.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+            r.text(
+                &shown,
+                rect.x + 36.0,
+                rect.y + 56.0,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.65),
+                None,
+            );
         }
         // download-dir text field overlays its row's value area when focused
         if self.settings_focus == 2 {
@@ -5251,11 +5817,22 @@ impl App {
             );
         }
         let gamepad = if self.gamepad_status.is_empty() {
-            format!("{}: A select · B back · LB/RB tabs · Start account", self.t("Gamepad"))
+            format!(
+                "{}: A select · B back · LB/RB tabs · Start account",
+                self.t("Gamepad")
+            )
         } else {
             self.gamepad_status.clone()
         };
-        r.text(&gamepad, 360.0, 912.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+        r.text(
+            &gamepad,
+            360.0,
+            912.0,
+            23.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.6),
+            None,
+        );
         r.text(
             &format!(
                 "Origin {} · {}: I in player · F11 fullscreen",
@@ -5389,7 +5966,13 @@ impl App {
         );
         let email = self.email_field.clone();
         let password = self.password_field.clone();
-        self.draw_field(r, signin_email_rect(), &email, "Email", self.signin_focus == 0);
+        self.draw_field(
+            r,
+            signin_email_rect(),
+            &email,
+            "Email",
+            self.signin_focus == 0,
+        );
         self.draw_field(
             r,
             signin_password_rect(),
@@ -5456,7 +6039,12 @@ impl App {
         let (email, initial) = match &self.user {
             Some(u) => (
                 u.email.clone(),
-                u.email.chars().next().unwrap_or('?').to_uppercase().to_string(),
+                u.email
+                    .chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string(),
             ),
             None => ("Not signed in".into(), "?".into()),
         };
@@ -5496,12 +6084,30 @@ impl App {
             None,
         );
         let rows = [
-            (self.t("Addons"), self.t("Install, remove and sync your addons")),
-            (self.t("My List"), self.t("Titles you saved, synced with Stremio")),
-            (self.t("Downloads"), self.t("Torrent and direct downloads on this PC")),
-            (self.t("Watch Together"), self.t("Watch in sync with someone on your network")),
-            (self.t("Settings"), self.t("Display, cache, downloads, language")),
-            (self.t("Sign out"), self.t("Remove the session from this PC")),
+            (
+                self.t("Addons"),
+                self.t("Install, remove and sync your addons"),
+            ),
+            (
+                self.t("My List"),
+                self.t("Titles you saved, synced with Stremio"),
+            ),
+            (
+                self.t("Downloads"),
+                self.t("Torrent and direct downloads on this PC"),
+            ),
+            (
+                self.t("Watch Together"),
+                self.t("Watch in sync with someone on your network"),
+            ),
+            (
+                self.t("Settings"),
+                self.t("Display, cache, downloads, language"),
+            ),
+            (
+                self.t("Sign out"),
+                self.t("Remove the session from this PC"),
+            ),
         ];
         for (i, (title, sub)) in rows.iter().enumerate() {
             let rect = account_row_rect(i);
@@ -5511,7 +6117,15 @@ impl App {
                 22.0,
                 Color::rgba(255, 255, 255, if focused { 48 } else { 24 }),
             );
-            r.text(title, rect.x + 36.0, rect.y + 8.0, 30.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                title,
+                rect.x + 36.0,
+                rect.y + 8.0,
+                30.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             r.text(
                 sub,
                 rect.x + 36.0,
@@ -5521,8 +6135,22 @@ impl App {
                 WHITE.alpha(0.6),
                 None,
             );
-            r.line(rect.x + rect.w - 52.0, rect.y + 26.0, rect.x + rect.w - 36.0, rect.y + 40.0, 3.5, WHITE.alpha(0.7));
-            r.line(rect.x + rect.w - 36.0, rect.y + 40.0, rect.x + rect.w - 52.0, rect.y + 54.0, 3.5, WHITE.alpha(0.7));
+            r.line(
+                rect.x + rect.w - 52.0,
+                rect.y + 26.0,
+                rect.x + rect.w - 36.0,
+                rect.y + 40.0,
+                3.5,
+                WHITE.alpha(0.7),
+            );
+            r.line(
+                rect.x + rect.w - 36.0,
+                rect.y + 40.0,
+                rect.x + rect.w - 52.0,
+                rect.y + 54.0,
+                3.5,
+                WHITE.alpha(0.7),
+            );
         }
         // Honest profiles note (server profile API unknown; see docs).
         r.text_lh(
@@ -5548,11 +6176,29 @@ impl App {
             Color::rgb(13, 13, 15),
         );
         self.draw_top_bar_scene(r, false);
-        r.text(self.t("My List"), MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("My List"),
+            MARGIN,
+            132.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         let collection = ["All", "Movies", "Shows", "Watched"][self.mylist_filter.min(3)];
         let total = self.library.my_list().len();
-        let movies = self.library.my_list().iter().filter(|i| i.type_() == "movie").count();
-        let shows = self.library.my_list().iter().filter(|i| i.type_() == "series").count();
+        let movies = self
+            .library
+            .my_list()
+            .iter()
+            .filter(|i| i.type_() == "movie")
+            .count();
+        let shows = self
+            .library
+            .my_list()
+            .iter()
+            .filter(|i| i.type_() == "series")
+            .count();
         r.text(
             &format!(
                 "Collection: {collection} · {total} titles ({movies} movies · {shows} shows) · C changes collection"
@@ -5607,7 +6253,15 @@ impl App {
                     .unwrap_or(false);
             if !has {
                 let t = r.ellipsize(&meta.name, 28.0, FontWeight::SemiBold, rect.w - 40.0);
-                r.text(&t, rect.x + 20.0, rect.y + rect.h - 50.0, 28.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+                r.text(
+                    &t,
+                    rect.x + 20.0,
+                    rect.y + rect.h - 50.0,
+                    28.0,
+                    FontWeight::SemiBold,
+                    WHITE.alpha(0.85),
+                    None,
+                );
             }
             if *progress > 0.01 {
                 let bar = Rect::new(rect.x + 16.0, rect.y + rect.h - 22.0, rect.w - 32.0, 6.0);
@@ -5619,8 +6273,24 @@ impl App {
                 );
             }
             let title = r.ellipsize(&meta.name, 26.0, FontWeight::Medium, rect.w - 6.0);
-            r.text(&title, rect.x + 2.0, rect.y + rect.h + 12.0, 26.0, FontWeight::Medium, WHITE.alpha(if focused { 1.0 } else { 0.88 }), None);
-            r.text(&meta.type_, rect.x + 2.0, rect.y + rect.h + 46.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+            r.text(
+                &title,
+                rect.x + 2.0,
+                rect.y + rect.h + 12.0,
+                26.0,
+                FontWeight::Medium,
+                WHITE.alpha(if focused { 1.0 } else { 0.88 }),
+                None,
+            );
+            r.text(
+                &meta.type_,
+                rect.x + 2.0,
+                rect.y + rect.h + 46.0,
+                22.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.5),
+                None,
+            );
         }
     }
 
@@ -5629,7 +6299,15 @@ impl App {
             let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
             r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
             let w = r.text_width("Sign in", 30.0, FontWeight::SemiBold);
-            r.text("Sign in", rect.x + (rect.w - w) / 2.0, rect.y + 22.0, 30.0, FontWeight::SemiBold, Color::rgb(16, 16, 18), None);
+            r.text(
+                "Sign in",
+                rect.x + (rect.w - w) / 2.0,
+                rect.y + 22.0,
+                30.0,
+                FontWeight::SemiBold,
+                Color::rgb(16, 16, 18),
+                None,
+            );
         }
         if self.mylist_focus < self.mylist_filtered().len() {
             let rect = search_card_rect(self.mylist_focus);
@@ -5677,11 +6355,23 @@ impl App {
             let rect = addon_row_rect(vis);
             r.glass(rect, 22.0, Color::rgba(255, 255, 255, 26));
             let name = r.ellipsize(&addon.manifest.name, 32.0, FontWeight::SemiBold, 760.0);
-            r.text(&name, rect.x + 36.0, rect.y + 18.0, 32.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &name,
+                rect.x + 36.0,
+                rect.y + 18.0,
+                32.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let resources = addon.manifest.resource_names().join(", ");
             let sub = format!(
                 "v{} · {} · {} · {}",
-                if addon.manifest.version.is_empty() { "?" } else { &addon.manifest.version },
+                if addon.manifest.version.is_empty() {
+                    "?"
+                } else {
+                    &addon.manifest.version
+                },
                 resources,
                 addon.host_label(),
                 match addon.source {
@@ -5690,9 +6380,25 @@ impl App {
                 }
             );
             let sub = r.ellipsize(&sub, 24.0, FontWeight::Regular, rect.w - 340.0);
-            r.text(&sub, rect.x + 36.0, rect.y + 62.0, 24.0, FontWeight::Regular, WHITE.alpha(0.62), None);
+            r.text(
+                &sub,
+                rect.x + 36.0,
+                rect.y + 62.0,
+                24.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.62),
+                None,
+            );
             if addon.is_official() {
-                r.text("OFFICIAL", rect.x + rect.w - 330.0, rect.y + 36.0, 21.0, FontWeight::SemiBold, Color::rgb(74, 222, 128), None);
+                r.text(
+                    "OFFICIAL",
+                    rect.x + rect.w - 330.0,
+                    rect.y + 36.0,
+                    21.0,
+                    FontWeight::SemiBold,
+                    Color::rgb(74, 222, 128),
+                    None,
+                );
             }
             // remove button
             let rm = addon_remove_rect(vis);
@@ -5736,9 +6442,21 @@ impl App {
         );
         let btn = addon_install_button_rect();
         r.glass(btn, 36.0, Color::rgba(74, 222, 128, 215));
-        let label = if self.addons_busy { "Working…" } else { "Install" };
+        let label = if self.addons_busy {
+            "Working…"
+        } else {
+            "Install"
+        };
         let w = r.text_width(label, 30.0, FontWeight::SemiBold);
-        r.text(label, btn.x + (btn.w - w) / 2.0, btn.y + 20.0, 30.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+        r.text(
+            label,
+            btn.x + (btn.w - w) / 2.0,
+            btn.y + 20.0,
+            30.0,
+            FontWeight::SemiBold,
+            Color::rgb(12, 20, 14),
+            None,
+        );
         if let Some(status) = self.addons_status.clone() {
             r.text_lh(
                 &status,
@@ -5759,7 +6477,15 @@ impl App {
     fn draw_downloads_scene(&mut self, r: &mut Renderer) {
         self.draw_backdrop(r);
         self.draw_top_bar_scene(r, true);
-        r.text("Downloads", MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            "Downloads",
+            MARGIN,
+            132.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         r.text(
             &format!(
                 "Saved to {} · ↑↓ choose · Enter/P pause-resume · Del delete · Esc back",
@@ -5800,7 +6526,15 @@ impl App {
                 Color::rgba(255, 255, 255, if focused { 44 } else { 24 }),
             );
             let title = r.ellipsize(&item.title, 30.0, FontWeight::SemiBold, rect.w - 700.0);
-            r.text(&title, rect.x + 36.0, rect.y + 14.0, 30.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &title,
+                rect.x + 36.0,
+                rect.y + 14.0,
+                30.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let speed = self
                 .download_speeds
                 .get(&item.id)
@@ -5827,7 +6561,15 @@ impl App {
                 sub = format!("{} · {}", item.state.label(), err);
             }
             let sub = r.ellipsize(&sub, 23.0, FontWeight::Regular, rect.w - 700.0);
-            r.text(&sub, rect.x + 36.0, rect.y + 56.0, 23.0, FontWeight::Regular, WHITE.alpha(0.62), None);
+            r.text(
+                &sub,
+                rect.x + 36.0,
+                rect.y + 56.0,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.62),
+                None,
+            );
             // progress bar
             let bar = Rect::new(rect.x + 36.0, rect.y + rect.h - 14.0, rect.w - 720.0, 5.0);
             r.rect(bar, 2.5, WHITE.alpha(0.22));
@@ -5840,7 +6582,15 @@ impl App {
                 );
             }
             let pct = format!("{:.0}%", frac * 100.0);
-            r.text(&pct, rect.x + rect.w - 660.0, rect.y + 34.0, 26.0, FontWeight::SemiBold, WHITE.alpha(0.9), None);
+            r.text(
+                &pct,
+                rect.x + rect.w - 660.0,
+                rect.y + 34.0,
+                26.0,
+                FontWeight::SemiBold,
+                WHITE.alpha(0.9),
+                None,
+            );
             // action + delete buttons
             let action = download_action_rect(vis);
             r.glass(action, 20.0, Color::rgba(255, 255, 255, 36));
@@ -5850,11 +6600,27 @@ impl App {
                 DownloadState::Done => "Play",
             };
             let w = r.text_width(label, 25.0, FontWeight::SemiBold);
-            r.text(label, action.x + (action.w - w) / 2.0, action.y + 17.0, 25.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                label,
+                action.x + (action.w - w) / 2.0,
+                action.y + 17.0,
+                25.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let del = download_delete_rect(vis);
             r.glass(del, 20.0, Color::rgba(255, 255, 255, 22));
             let w = r.text_width("Delete", 25.0, FontWeight::SemiBold);
-            r.text("Delete", del.x + (del.w - w) / 2.0, del.y + 17.0, 25.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+            r.text(
+                "Delete",
+                del.x + (del.w - w) / 2.0,
+                del.y + 17.0,
+                25.0,
+                FontWeight::SemiBold,
+                WHITE.alpha(0.85),
+                None,
+            );
         }
         if items.len() > 5 {
             r.text(
@@ -5873,7 +6639,15 @@ impl App {
         let btn = magnet_add_button_rect();
         r.glass(btn, 36.0, Color::rgba(74, 222, 128, 215));
         let w = r.text_width("Add magnet", 29.0, FontWeight::SemiBold);
-        r.text("Add magnet", btn.x + (btn.w - w) / 2.0, btn.y + 21.0, 29.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+        r.text(
+            "Add magnet",
+            btn.x + (btn.w - w) / 2.0,
+            btn.y + 21.0,
+            29.0,
+            FontWeight::SemiBold,
+            Color::rgb(12, 20, 14),
+            None,
+        );
         r.text(
             "Torrent cache is capped (ORIGIN_TORRENT_CACHE_GB, default 20 GB); downloads are kept until you delete them.",
             MARGIN,
@@ -5890,7 +6664,15 @@ impl App {
         r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
         let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
-        r.text("Cast · DLNA", panel.x + 48.0, panel.y + 40.0, 38.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            "Cast · DLNA",
+            panel.x + 48.0,
+            panel.y + 40.0,
+            38.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         r.text(
             if self.cast_searching {
                 "Searching your network for DLNA renderers…"
@@ -5913,9 +6695,25 @@ impl App {
                 r.glass(rect, 16.0, Color::rgba(255, 255, 255, 46));
             }
             let name = r.ellipsize(&dev.name, 28.0, FontWeight::SemiBold, 460.0);
-            r.text(&name, rect.x + 28.0, rect.y + 14.0, 28.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &name,
+                rect.x + 28.0,
+                rect.y + 14.0,
+                28.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let w = r.text_width(&dev.ip, 23.0, FontWeight::Regular);
-            r.text(&dev.ip, rect.x + rect.w - 28.0 - w, rect.y + 17.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+            r.text(
+                &dev.ip,
+                rect.x + rect.w - 28.0 - w,
+                rect.y + 17.0,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.6),
+                None,
+            );
         }
         if let Some(active) = &self.cast_active {
             r.text(
@@ -5961,9 +6759,7 @@ impl App {
                 None,
             );
             r.text(
-                &format!(
-                    "Finding peers and metadata · {secs:.0}s · Esc to cancel"
-                ),
+                &format!("Finding peers and metadata · {secs:.0}s · Esc to cancel"),
                 card.x + 40.0,
                 card.y + 88.0,
                 25.0,
@@ -5990,7 +6786,15 @@ impl App {
         } else {
             "Torrent · buffering".to_string()
         };
-        r.text(&title, card.x + 40.0, card.y + 28.0, 30.0, FontWeight::SemiBold, WHITE, None);
+        r.text(
+            &title,
+            card.x + 40.0,
+            card.y + 28.0,
+            30.0,
+            FontWeight::SemiBold,
+            WHITE,
+            None,
+        );
         let line = format!(
             "{} peers ({} seeders) · ↓ {} · ↑ {} · {} / {}",
             stats.peers_live,
@@ -6001,7 +6805,15 @@ impl App {
             crate::torrent::format_bytes(stats.file_total_bytes),
         );
         let line = r.ellipsize(&line, 25.0, FontWeight::Regular, card.w - 80.0);
-        r.text(&line, card.x + 40.0, card.y + 78.0, 25.0, FontWeight::Regular, WHITE.alpha(0.75), None);
+        r.text(
+            &line,
+            card.x + 40.0,
+            card.y + 78.0,
+            25.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.75),
+            None,
+        );
         let bar = Rect::new(card.x + 40.0, card.y + 126.0, card.w - 80.0, 7.0);
         r.rect(bar, 3.5, WHITE.alpha(0.22));
         let frac = stats.fraction();
@@ -6014,7 +6826,15 @@ impl App {
         }
         let pct = format!("{:.0}%", frac * 100.0);
         let w = r.text_width(&pct, 24.0, FontWeight::SemiBold);
-        r.text(&pct, card.x + card.w - 40.0 - w, card.y + 28.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.9), None);
+        r.text(
+            &pct,
+            card.x + card.w - 40.0 - w,
+            card.y + 28.0,
+            24.0,
+            FontWeight::SemiBold,
+            WHITE.alpha(0.9),
+            None,
+        );
     }
 
     /// Render the muted preview into `rect` when it belongs to
@@ -6023,7 +6843,9 @@ impl App {
         if self.preview_meta_id.as_deref() != Some(meta_id) {
             return;
         }
-        let Some(p) = &self.preview_player else { return };
+        let Some(p) = &self.preview_player else {
+            return;
+        };
         if p.duration().unwrap_or(0.0) <= 0.0 {
             return; // no frame yet: artwork stays
         }
@@ -6048,14 +6870,30 @@ impl App {
         // "Preview" chip
         let chip = Rect::new(rect.x + rect.w - 150.0, rect.y + 20.0, 128.0, 44.0);
         r.rect(chip, 22.0, BLACK.alpha(0.55));
-        r.text("PREVIEW", chip.x + 22.0, chip.y + 12.0, 20.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+        r.text(
+            "PREVIEW",
+            chip.x + 22.0,
+            chip.y + 12.0,
+            20.0,
+            FontWeight::SemiBold,
+            WHITE.alpha(0.92),
+            None,
+        );
     }
 
     fn draw_subs_overlay(&mut self, r: &mut Renderer) {
         r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
         let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
-        r.text("Subtitles", panel.x + 48.0, panel.y + 40.0, 38.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            "Subtitles",
+            panel.x + 48.0,
+            panel.y + 40.0,
+            38.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         r.text(
             "From your subtitle addons · ↑↓ choose · Enter load · Esc close",
             panel.x + 48.0,
@@ -6072,10 +6910,26 @@ impl App {
                 r.glass(rect, 16.0, Color::rgba(255, 255, 255, 46));
             }
             let label = r.ellipsize(&sub.display_label(), 28.0, FontWeight::SemiBold, 460.0);
-            r.text(&label, rect.x + 28.0, rect.y + 14.0, 28.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &label,
+                rect.x + 28.0,
+                rect.y + 14.0,
+                28.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let src = r.ellipsize(source, 23.0, FontWeight::Regular, 260.0);
             let w = r.text_width(&src, 23.0, FontWeight::Regular);
-            r.text(&src, rect.x + rect.w - 28.0 - w, rect.y + 17.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+            r.text(
+                &src,
+                rect.x + rect.w - 28.0 - w,
+                rect.y + 17.0,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.6),
+                None,
+            );
         }
     }
 
@@ -6140,16 +6994,42 @@ impl App {
                 .unwrap_or(false);
             if !has {
                 let t = r.ellipsize(&meta.name, 28.0, FontWeight::SemiBold, rect.w - 40.0);
-                r.text(&t, rect.x + 20.0, rect.y + rect.h - 50.0, 28.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+                r.text(
+                    &t,
+                    rect.x + 20.0,
+                    rect.y + rect.h - 50.0,
+                    28.0,
+                    FontWeight::SemiBold,
+                    WHITE.alpha(0.85),
+                    None,
+                );
             }
             let title = r.ellipsize(&meta.name, 26.0, FontWeight::Medium, rect.w - 6.0);
-            r.text(&title, rect.x + 2.0, rect.y + rect.h + 12.0, 26.0, FontWeight::Medium, WHITE.alpha(if focused { 1.0 } else { 0.88 }), None);
+            r.text(
+                &title,
+                rect.x + 2.0,
+                rect.y + rect.h + 12.0,
+                26.0,
+                FontWeight::Medium,
+                WHITE.alpha(if focused { 1.0 } else { 0.88 }),
+                None,
+            );
             let sub = format!(
                 "{}{}",
                 meta.type_,
-                meta.year_label().map(|y| format!(" · {y}")).unwrap_or_default()
+                meta.year_label()
+                    .map(|y| format!(" · {y}"))
+                    .unwrap_or_default()
             );
-            r.text(&sub, rect.x + 2.0, rect.y + rect.h + 46.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+            r.text(
+                &sub,
+                rect.x + 2.0,
+                rect.y + rect.h + 46.0,
+                22.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.5),
+                None,
+            );
         }
     }
 
@@ -6162,10 +7042,28 @@ impl App {
         } else {
             self.search_query.clone()
         };
-        let alpha = if self.search_query.is_empty() { 0.45 } else { 1.0 };
-        let w = r.text(&shown, field.x + 40.0, field.y + 25.0, 34.0, FontWeight::Medium, WHITE.alpha(alpha), Some(700.0)).0;
+        let alpha = if self.search_query.is_empty() {
+            0.45
+        } else {
+            1.0
+        };
+        let w = r
+            .text(
+                &shown,
+                field.x + 40.0,
+                field.y + 25.0,
+                34.0,
+                FontWeight::Medium,
+                WHITE.alpha(alpha),
+                Some(700.0),
+            )
+            .0;
         if (self.time * 1.6) % 1.0 < 0.55 {
-            r.rect(Rect::new(field.x + 44.0 + w, field.y + 24.0, 3.0, 38.0), 1.5, WHITE.alpha(0.9));
+            r.rect(
+                Rect::new(field.x + 44.0 + w, field.y + 24.0, 3.0, 38.0),
+                1.5,
+                WHITE.alpha(0.9),
+            );
         }
         if self.search_focus < self.search_results.len() && !self.search_results.is_empty() {
             let rect = search_card_rect(self.search_focus);
@@ -6188,9 +7086,25 @@ impl App {
         r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
         let panel = Rect::new(360.0, 110.0, 1200.0, 860.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 170));
-        r.text("Choose a stream", panel.x + 48.0, panel.y + 36.0, 38.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            "Choose a stream",
+            panel.x + 48.0,
+            panel.y + 36.0,
+            38.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         let t = r.ellipsize(&title, 27.0, FontWeight::Medium, panel.w - 96.0);
-        r.text(&t, panel.x + 48.0, panel.y + 88.0, 27.0, FontWeight::Medium, WHITE.alpha(0.75), None);
+        r.text(
+            &t,
+            panel.x + 48.0,
+            panel.y + 88.0,
+            27.0,
+            FontWeight::Medium,
+            WHITE.alpha(0.75),
+            None,
+        );
         // Best-pick banner: transparent heuristic, one click / B key.
         if let Some(best_idx) = best {
             let rect = best_pick_rect();
@@ -6211,12 +7125,36 @@ impl App {
             }
             let label = format!("★ Best pick — {} · {}", c.source, facts.join(" · "));
             let label = r.ellipsize(&label, 26.0, FontWeight::SemiBold, rect.w - 220.0);
-            r.text(&label, rect.x + 28.0, rect.y + 15.0, 26.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+            r.text(
+                &label,
+                rect.x + 28.0,
+                rect.y + 15.0,
+                26.0,
+                FontWeight::SemiBold,
+                Color::rgb(12, 20, 14),
+                None,
+            );
             let hint = "Enter / B";
             let w = r.text_width(hint, 23.0, FontWeight::SemiBold);
-            r.text(hint, rect.x + rect.w - 28.0 - w, rect.y + 17.0, 23.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+            r.text(
+                hint,
+                rect.x + rect.w - 28.0 - w,
+                rect.y + 17.0,
+                23.0,
+                FontWeight::SemiBold,
+                Color::rgb(12, 20, 14),
+                None,
+            );
         } else if pending > 0 {
-            r.text("Asking addons…", panel.x + 48.0, panel.y + 140.0, 24.0, FontWeight::Regular, WHITE.alpha(0.55), None);
+            r.text(
+                "Asking addons…",
+                panel.x + 48.0,
+                panel.y + 140.0,
+                24.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.55),
+                None,
+            );
         }
         for vis in 0..PICKER_VISIBLE {
             let i = scroll + vis;
@@ -6226,14 +7164,30 @@ impl App {
                 r.glass(rect, 18.0, Color::rgba(255, 255, 255, 46));
             }
             let label = r.ellipsize(&choice.label, 28.0, FontWeight::SemiBold, rect.w - 240.0);
-            r.text(&label, rect.x + 28.0, rect.y + 10.0, 28.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &label,
+                rect.x + 28.0,
+                rect.y + 10.0,
+                28.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             let sub = r.ellipsize(
                 &format!("{} · {}", choice.source, choice.sub),
                 23.0,
                 FontWeight::Regular,
                 rect.w - 240.0,
             );
-            r.text(&sub, rect.x + 28.0, rect.y + 46.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+            r.text(
+                &sub,
+                rect.x + 28.0,
+                rect.y + 46.0,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.6),
+                None,
+            );
             let (badge, color) = match choice.action {
                 ChoiceAction::Direct(_) => ("PLAY", Color::rgb(74, 222, 128)),
                 ChoiceAction::External(_) => ("OPEN", Color::rgb(96, 165, 250)),
@@ -6241,7 +7195,15 @@ impl App {
                 ChoiceAction::Test => ("SAMPLE", WHITE.alpha(0.6)),
             };
             let bw = r.text_width(badge, 20.0, FontWeight::SemiBold);
-            r.text(badge, rect.x + rect.w - 28.0 - bw, rect.y + 26.0, 20.0, FontWeight::SemiBold, color, None);
+            r.text(
+                badge,
+                rect.x + rect.w - 28.0 - bw,
+                rect.y + 26.0,
+                20.0,
+                FontWeight::SemiBold,
+                color,
+                None,
+            );
         }
         let mut y = panel.y + panel.h - 92.0;
         if subs_count > 0 {
@@ -6258,7 +7220,15 @@ impl App {
         }
         for err in errors.iter().take(1) {
             let e = r.ellipsize(err, 21.0, FontWeight::Regular, panel.w - 96.0);
-            r.text(&e, panel.x + 48.0, y, 21.0, FontWeight::Regular, WHITE.alpha(0.45), None);
+            r.text(
+                &e,
+                panel.x + 48.0,
+                y,
+                21.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.45),
+                None,
+            );
             y += 28.0;
         }
         let more = if choices.len() > PICKER_VISIBLE {
@@ -6299,9 +7269,30 @@ impl App {
                     .to_uppercase()
                     .to_string();
                 let w = r.text_width(&initial, 30.0, FontWeight::Bold);
-                r.text(&initial, 92.0 - w / 2.0, 42.0, 30.0, FontWeight::Bold, WHITE, None);
-                if self.cached_tab_rects.first().map(|r| r.x > 330.0).unwrap_or(true) {
-                    r.text(self.t("Account"), 134.0, 44.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+                r.text(
+                    &initial,
+                    92.0 - w / 2.0,
+                    42.0,
+                    30.0,
+                    FontWeight::Bold,
+                    WHITE,
+                    None,
+                );
+                if self
+                    .cached_tab_rects
+                    .first()
+                    .map(|r| r.x > 330.0)
+                    .unwrap_or(true)
+                {
+                    r.text(
+                        self.t("Account"),
+                        134.0,
+                        44.0,
+                        24.0,
+                        FontWeight::SemiBold,
+                        WHITE.alpha(0.92),
+                        None,
+                    );
                 }
             }
             None => {
@@ -6311,8 +7302,21 @@ impl App {
                 r.circle(86.0, 56.0, 2.6, Color::rgb(30, 27, 24));
                 r.circle(98.0, 56.0, 2.6, Color::rgb(30, 27, 24));
                 r.line(86.0, 65.0, 98.0, 65.0, 2.4, Color::rgb(30, 27, 24));
-                if self.cached_tab_rects.first().map(|r| r.x > 330.0).unwrap_or(true) {
-                    r.text(self.t("Sign in"), 134.0, 44.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+                if self
+                    .cached_tab_rects
+                    .first()
+                    .map(|r| r.x > 330.0)
+                    .unwrap_or(true)
+                {
+                    r.text(
+                        self.t("Sign in"),
+                        134.0,
+                        44.0,
+                        24.0,
+                        FontWeight::SemiBold,
+                        WHITE.alpha(0.92),
+                        None,
+                    );
                 }
             }
         }
@@ -6341,7 +7345,12 @@ impl App {
         }
         self.tab_pill_x.update(target.x, dt, 190.0, 22.0);
         self.tab_pill_w.update(target.w, dt, 190.0, 22.0);
-        let pill = Rect::new(self.tab_pill_x.value, target.y, self.tab_pill_w.value, target.h);
+        let pill = Rect::new(
+            self.tab_pill_x.value,
+            target.y,
+            self.tab_pill_w.value,
+            target.h,
+        );
         r.glass(pill, 30.0, Color::rgba(255, 255, 255, 44));
 
         for (i, (tab, rect)) in TABS.iter().zip(rects.iter()).enumerate() {
@@ -6381,7 +7390,15 @@ impl App {
             let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
             r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
             let w = r.text_width("Retry", 30.0, FontWeight::SemiBold);
-            r.text("Retry", rect.x + (rect.w - w) / 2.0, rect.y + 22.0, 30.0, FontWeight::SemiBold, Color::rgb(16, 16, 18), None);
+            r.text(
+                "Retry",
+                rect.x + (rect.w - w) / 2.0,
+                rect.y + 22.0,
+                30.0,
+                FontWeight::SemiBold,
+                Color::rgb(16, 16, 18),
+                None,
+            );
         }
         // billboard pills are glass, floating over the artwork
         if self.billboard.is_some() && self.scroll_y.value < 700.0 {
@@ -6405,12 +7422,7 @@ impl App {
                 .map(|s| s.value)
                 .unwrap_or(1.0);
             let drawn = rect.scaled(scale);
-            r.glass_ring(
-                drawn.inset(-2.0),
-                20.0,
-                5.0,
-                Color::rgba(255, 255, 255, 90),
-            );
+            r.glass_ring(drawn.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
         }
         self.draw_top_bar_glass(r, dt);
     }
@@ -6521,7 +7533,11 @@ impl App {
             // clear liquid glass over the artwork
             r.glass(rect, 32.0, Color::rgba(255, 255, 255, 34));
         }
-        let fg = if primary { Color::rgb(16, 16, 18) } else { WHITE };
+        let fg = if primary {
+            Color::rgb(16, 16, 18)
+        } else {
+            WHITE
+        };
         let cy = rect.y + rect.h / 2.0;
         let text_w = r.text_width(label, 30.0, FontWeight::SemiBold);
         let icon_w = 34.0;
@@ -6565,7 +7581,10 @@ impl App {
         let mut cx = x;
         let grey = WHITE.alpha(0.62);
         if let Some(rating) = &meta.imdb_rating {
-            cx += r.text("IMDb", cx, y, size, FontWeight::Medium, grey, None).0 + 12.0;
+            cx += r
+                .text("IMDb", cx, y, size, FontWeight::Medium, grey, None)
+                .0
+                + 12.0;
             cx += r
                 .text(rating, cx, y, size, FontWeight::SemiBold, WHITE, None)
                 .0;
@@ -6625,11 +7644,7 @@ impl App {
                 let pulse = 0.5 + 0.5 * (self.time * 2.2).sin();
                 for col in 0..4 {
                     let rect = self.card_rect(row_idx, col);
-                    r.rect(
-                        rect,
-                        18.0,
-                        Color::rgb(34, 34, 40).alpha(0.55 + 0.3 * pulse),
-                    );
+                    r.rect(rect, 18.0, Color::rgb(34, 34, 40).alpha(0.55 + 0.3 * pulse));
                 }
                 continue;
             }
@@ -6817,15 +7832,39 @@ impl App {
                     None,
                 );
                 let t = r.ellipsize(&ep.title, 26.0, FontWeight::Medium, rect.w - 220.0);
-                r.text(&t, rect.x + 150.0, rect.y + 17.0, 26.0, FontWeight::Medium, WHITE.alpha(0.95), None);
+                r.text(
+                    &t,
+                    rect.x + 150.0,
+                    rect.y + 17.0,
+                    26.0,
+                    FontWeight::Medium,
+                    WHITE.alpha(0.95),
+                    None,
+                );
                 if let Some(rel) = &ep.released {
                     let d: String = rel.chars().take(10).collect();
                     let w = r.text_width(&d, 22.0, FontWeight::Regular);
-                    r.text(&d, rect.x + rect.w - 24.0 - w, rect.y + 20.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+                    r.text(
+                        &d,
+                        rect.x + rect.w - 24.0 - w,
+                        rect.y + 20.0,
+                        22.0,
+                        FontWeight::Regular,
+                        WHITE.alpha(0.5),
+                        None,
+                    );
                 }
             }
         } else if self.detail_loading {
-            r.text("Loading episodes…", x, 612.0, 26.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+            r.text(
+                "Loading episodes…",
+                x,
+                612.0,
+                26.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.6),
+                None,
+            );
         }
         // cast: initial discs + names (only when no episode list)
         let cast: Vec<String> = if meta.videos.is_empty() {
@@ -6925,11 +7964,19 @@ impl App {
                     Color::rgba(255, 255, 255, 30)
                 },
             );
-            let fg = if active { Color::rgb(12, 20, 14) } else { WHITE };
+            let fg = if active {
+                Color::rgb(12, 20, 14)
+            } else {
+                WHITE
+            };
             match i {
                 0 => {
                     r.polygon(
-                        &[(cx - 7.0, cyy - 10.0), (cx - 7.0, cyy + 10.0), (cx + 10.0, cyy)],
+                        &[
+                            (cx - 7.0, cyy - 10.0),
+                            (cx - 7.0, cyy + 10.0),
+                            (cx + 10.0, cyy),
+                        ],
                         fg,
                     );
                 }
@@ -6951,8 +7998,8 @@ impl App {
                 3 => {
                     let mut pts = vec![(cx, cyy)];
                     for k in 0..=10 {
-                        let ang = -std::f32::consts::FRAC_PI_2
-                            + k as f32 * std::f32::consts::PI / 5.0;
+                        let ang =
+                            -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::PI / 5.0;
                         let rad = if k % 2 == 0 { 14.0 } else { 6.0 };
                         pts.push((cx + rad * ang.cos(), cyy + rad * ang.sin()));
                     }
@@ -7097,7 +8144,15 @@ impl App {
                 .map(|v| format!("Buffering {:.0}%", v.clamp(0.0, 100.0)))
                 .unwrap_or_else(|| "Buffering…".into());
             let w = r.text_width(&pct, 27.0, FontWeight::SemiBold);
-            r.text(&pct, 960.0 - w / 2.0, 606.0, 27.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+            r.text(
+                &pct,
+                960.0 - w / 2.0,
+                606.0,
+                27.0,
+                FontWeight::SemiBold,
+                WHITE.alpha(0.92),
+                None,
+            );
         } else if paused && self.player.is_some() {
             r.glass(
                 Rect::new(960.0 - 62.0, 540.0 - 62.0, 124.0, 124.0),
@@ -7152,17 +8207,22 @@ impl App {
                 let bx = (self.mouse.0 - lw / 2.0 - 18.0).clamp(48.0, 1920.0 - lw - 84.0);
                 let bubble = Rect::new(bx, bar.y - 72.0, lw + 36.0, 48.0);
                 r.glass(bubble, 20.0, Color::rgba(16, 16, 22, 180));
-                r.text(&label, bubble.x + 18.0, bubble.y + 12.0, 24.0, FontWeight::SemiBold, WHITE, None);
+                r.text(
+                    &label,
+                    bubble.x + 18.0,
+                    bubble.y + 12.0,
+                    24.0,
+                    FontWeight::SemiBold,
+                    WHITE,
+                    None,
+                );
                 r.circle(bar.x + bar.w * hfrac, bar.y + 3.0, 7.0, WHITE.alpha(0.85));
             }
         }
         // transport row
         let cy = 1018.0;
         if paused {
-            r.polygon(
-                &[(80.0, cy - 16.0), (80.0, cy + 16.0), (108.0, cy)],
-                WHITE,
-            );
+            r.polygon(&[(80.0, cy - 16.0), (80.0, cy + 16.0), (108.0, cy)], WHITE);
         } else {
             r.rect(Rect::new(80.0, cy - 16.0, 9.0, 32.0), 2.0, WHITE);
             r.rect(Rect::new(97.0, cy - 16.0, 9.0, 32.0), 2.0, WHITE);
@@ -7191,7 +8251,15 @@ impl App {
                 next.title
             );
             let label = r.ellipsize(&label, 25.0, FontWeight::SemiBold, rect.w - 90.0);
-            r.text(&label, rect.x + 26.0, rect.y + 16.0, 25.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &label,
+                rect.x + 26.0,
+                rect.y + 16.0,
+                25.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
             r.polygon(
                 &[
                     (rect.x + rect.w - 44.0, rect.y + 18.0),
@@ -7210,10 +8278,25 @@ impl App {
                 format!("CC · {}", self.player_subtitles.len())
             };
             let w = r.text_width(&label, 25.0, FontWeight::SemiBold);
-            r.text(&label, rect.x + (rect.w - w) / 2.0, rect.y + 16.0, 25.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &label,
+                rect.x + (rect.w - w) / 2.0,
+                rect.y + 16.0,
+                25.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
         }
         for (rect, label) in [
-            (pip_button_rect(), if self.pip_on { "PiP on".to_string() } else { "PiP".to_string() }),
+            (
+                pip_button_rect(),
+                if self.pip_on {
+                    "PiP on".to_string()
+                } else {
+                    "PiP".to_string()
+                },
+            ),
             (
                 watch_button_rect(),
                 if self.wt_session.is_some() {
@@ -7234,7 +8317,15 @@ impl App {
         ] {
             r.glass(rect, 26.0, Color::rgba(255, 255, 255, 40));
             let w = r.text_width(&label, 25.0, FontWeight::SemiBold);
-            r.text(&label, rect.x + (rect.w - w) / 2.0, rect.y + 16.0, 25.0, FontWeight::SemiBold, WHITE, None);
+            r.text(
+                &label,
+                rect.x + (rect.w - w) / 2.0,
+                rect.y + 16.0,
+                25.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
         }
         // volume / speed / aspect readout
         const ASPECT_LABELS: [&str; 4] = ["Auto", "16:9", "4:3", "21:9"];
@@ -7242,9 +8333,18 @@ impl App {
             "Vol {:.0}% · {:.2}× · {}",
             self.volume, self.speed, ASPECT_LABELS[self.aspect_idx]
         );
-        r.text(&readout, 420.0, cy - 15.0, 24.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        r.text(
+            &readout,
+            420.0,
+            cy - 15.0,
+            24.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.65),
+            None,
+        );
         self.draw_torrent_card(r);
-        let hint = "Space · ←/→ · ↑/↓ vol · [ ] speed · V aspect · W together · I PiP · G cast · Esc";
+        let hint =
+            "Space · ←/→ · ↑/↓ vol · [ ] speed · V aspect · W together · I PiP · G cast · Esc";
         let hw = r.text_width(hint, 24.0, FontWeight::Regular);
         r.text(
             hint,
@@ -7289,11 +8389,15 @@ pub enum Key {
     Paste(String),
 }
 
-
 fn grid_card_rect(vis: usize) -> Rect {
     let col = (vis % 4) as f32;
     let row = (vis / 4) as f32;
-    Rect::new(MARGIN + col * (CARD_W + CARD_GAP), 300.0 + row * 300.0, CARD_W, 200.0)
+    Rect::new(
+        MARGIN + col * (CARD_W + CARD_GAP),
+        300.0 + row * 300.0,
+        CARD_W,
+        200.0,
+    )
 }
 fn chip_rect(i: usize) -> Rect {
     // source | genre | year | sort | load more
@@ -7556,7 +8660,6 @@ fn open_external(url: &str) {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 }
-
 
 /// Persist the session (authKey + profile) DPAPI-protected on Windows.
 /// The password is never stored anywhere.

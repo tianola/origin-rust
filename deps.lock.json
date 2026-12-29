@@ -1,0 +1,29 @@
+{
+  "libmpv": {
+    "version": "mpv v0.42.0-269-gafd386480 (shinchiro mpv-dev-x86_64 20261210)",
+    "url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-dev-x86_64-20261210-git-afd386480c.7z",
+    "archive_sha256": "9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5",
+    "dll_sha256": "0cdea144d82472c0fa7b74e6184d30cbea123d2bcad9f4f8dec9bded4fccb62a",
+    "license": "GPL-3.0 (shinchiro FFmpeg --enable-gpl --enable-version3); dynamic DLL, replaceable",
+    "note": "shinchiro keeps ~30 daily builds; re-pin + re-hash when URL 404s"
+  },
+  "angle": {
+    "version": "Electron 43.8.3 win32-x64 (libEGL/libGLESv2)",
+    "url": "https://github.com/electron/electron/releases/download/v43.8.3/electron-v43.8.3-win32-x64.zip",
+    "archive_sha256": "98efbd2d1c7bd44150c0aa800cd9ac5fefcefd2d44fd94958a95d6744d86c6de",
+    "libEGL_sha256": "6684bb1655fd78a3fc448cc1c7e9ce2bd4d5a0cf318fe458fbf75340d95e5554",
+    "libGLESv2_sha256": "7d4828964cd058ca6f355f5dd85e4e65a8c673ea342c992586dd285e14bd3094",
+    "license": "BSD-style (Chromium/ANGLE); LICENSES.chromium.html.gz shipped in licenses/",
+    "note": "Electron 44+ builds ANGLE into exe; do not float past 43.x without re-checking DLL layout"
+  },
+  "fonts": {
+    "inter": "Inter 4.1 (OFL) via tools/fetch-fonts.sh",
+    "noto_sans_arabic": "Fontsource noto-sans-arabic 400/700 (OFL) via tools/fetch-fonts.sh",
+    "note": "fetch-fonts.sh uses @latest for Noto; pin before next release if hashes drift"
+  },
+  "nsis": {
+    "version": "3.13 (CI portable zip / Linux apt >=3.11)",
+    "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip",
+    "note": "verify hash on first CI download, then pin it here; CVE-2025-43715 fixed in 3.11"
+  }
+}

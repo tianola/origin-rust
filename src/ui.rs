@@ -284,14 +284,7 @@ impl Renderer {
             let stride = std::mem::size_of::<Vertex>() as i32;
             let attrib = |loc: u32, size: i32, offset: usize| {
                 gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(
-                    loc,
-                    size,
-                    glow::FLOAT,
-                    false,
-                    stride,
-                    offset as i32,
-                );
+                gl.vertex_attrib_pointer_f32(loc, size, glow::FLOAT, false, stride, offset as i32);
             };
             attrib(0, 2, 0);
             attrib(1, 2, 8);
@@ -312,8 +305,16 @@ impl Renderer {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(&[255, 255, 255, 255])),
             );
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
 
             let atlas = gl.create_texture().map_err(|e| e.to_string())?;
             gl.bind_texture(glow::TEXTURE_2D, Some(atlas));
@@ -330,8 +331,16 @@ impl Renderer {
                 glow::PixelUnpackData::Slice(None),
             );
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_WRAP_S,
@@ -520,14 +529,14 @@ impl Renderer {
             self.gl.clear(glow::COLOR_BUFFER_BIT);
             self.gl
                 .viewport(viewport.0, viewport.1, viewport.2, viewport.3);
-            self.gl.scissor(viewport.0, viewport.1, viewport.2, viewport.3);
+            self.gl
+                .scissor(viewport.0, viewport.1, viewport.2, viewport.3);
             self.gl.enable(glow::SCISSOR_TEST);
             self.gl.clear_color(clear.0[0], clear.0[1], clear.0[2], 1.0);
             self.gl.clear(glow::COLOR_BUFFER_BIT);
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.enable(glow::BLEND);
-            self.gl
-                .blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             self.gl.disable(glow::DEPTH_TEST);
         }
     }
@@ -622,8 +631,7 @@ impl Renderer {
         unsafe {
             self.gl.disable(glow::BLEND);
             // downsample blit: window -> blur target A (linear filtering)
-            self.gl
-                .bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+            self.gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
             self.gl
                 .bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.blur_fbos[0]);
             self.gl.blit_framebuffer(
@@ -671,8 +679,7 @@ impl Renderer {
                 crate::log_line(&format!("gl_error 0x{e:04x} after composite"));
             }
             self.gl.enable(glow::BLEND);
-            self.gl
-                .blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         }
     }
 
@@ -688,13 +695,11 @@ impl Renderer {
                 self.batch.as_ptr() as *const u8,
                 self.batch.len() * std::mem::size_of::<Vertex>(),
             );
-            self.gl.buffer_data_u8_slice(
-                glow::ARRAY_BUFFER,
-                bytes,
-                glow::STREAM_DRAW,
-            );
+            self.gl
+                .buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
             if let Some(loc) = &self.u_aa {
-                self.gl.uniform_1_f32(Some(loc), 0.75 / self.scale.max(0.01));
+                self.gl
+                    .uniform_1_f32(Some(loc), 0.75 / self.scale.max(0.01));
             }
             if let Some(loc) = &self.u_tex {
                 self.gl.uniform_1_i32(Some(loc), 0);
@@ -703,15 +708,14 @@ impl Renderer {
                 self.gl.uniform_1_i32(Some(loc), 1);
             }
             self.gl.active_texture(glow::TEXTURE1);
-            self.gl.bind_texture(
-                glow::TEXTURE_2D,
-                self.blur_texs[1].or(Some(self.white)),
-            );
+            self.gl
+                .bind_texture(glow::TEXTURE_2D, self.blur_texs[1].or(Some(self.white)));
             self.gl.active_texture(glow::TEXTURE0);
             let segments = std::mem::take(&mut self.segments);
             for (tex, start, count) in segments {
                 self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                self.gl.draw_arrays(glow::TRIANGLES, start as i32, count as i32);
+                self.gl
+                    .draw_arrays(glow::TRIANGLES, start as i32, count as i32);
             }
         }
         self.batch.clear();
@@ -767,7 +771,15 @@ impl Renderer {
 
     pub fn rect(&mut self, r: Rect, radius: f32, color: Color) {
         let white = self.white;
-        self.quad(white, r, [0.0, 0.0, 1.0, 1.0], [color; 4], radius, MODE_SOLID, 0.0);
+        self.quad(
+            white,
+            r,
+            [0.0, 0.0, 1.0, 1.0],
+            [color; 4],
+            radius,
+            MODE_SOLID,
+            0.0,
+        );
     }
 
     /// Vertical gradient (top -> bottom), clipped to the rounded rect.
@@ -877,7 +889,15 @@ impl Renderer {
     pub fn glass(&mut self, r: Rect, radius: f32, tint: Color) {
         let white = self.white;
         self.shadow(r, radius, 30.0, BLACK.alpha(0.38));
-        self.quad(white, r, [0.0, 0.0, 1.0, 1.0], [tint; 4], radius, MODE_GLASS, 0.0);
+        self.quad(
+            white,
+            r,
+            [0.0, 0.0, 1.0, 1.0],
+            [tint; 4],
+            radius,
+            MODE_GLASS,
+            0.0,
+        );
     }
 
     /// Liquid-glass ring (focus frame around a card).
@@ -999,7 +1019,10 @@ impl Renderer {
                 glow::TEXTURE_WRAP_T,
                 glow::CLAMP_TO_EDGE as i32,
             );
-            if let Some(old) = self.images.insert(url.to_string(), Texture { id: tex, w, h }) {
+            if let Some(old) = self
+                .images
+                .insert(url.to_string(), Texture { id: tex, w, h })
+            {
                 self.gl.delete_texture(old.id);
             }
         }
@@ -1033,18 +1056,21 @@ impl Renderer {
             v1 = v0 + visible;
         }
         let color = WHITE.alpha(alpha);
-        self.quad(id, r, [u0, v0, u1, v1], [color; 4], radius, MODE_TEXTURE, 0.0);
+        self.quad(
+            id,
+            r,
+            [u0, v0, u1, v1],
+            [color; 4],
+            radius,
+            MODE_TEXTURE,
+            0.0,
+        );
         true
     }
 
     /// Draw an image contain-fit inside `r`, anchored bottom-left (logos).
     /// Returns the rect actually drawn.
-    pub fn image_contain_bottom_left(
-        &mut self,
-        url: &str,
-        r: Rect,
-        alpha: f32,
-    ) -> Option<Rect> {
+    pub fn image_contain_bottom_left(&mut self, url: &str, r: Rect, alpha: f32) -> Option<Rect> {
         let tex = self.images.get(url)?;
         let (id, tw, th) = (tex.id, tex.w as f32, tex.h as f32);
         let s = (r.w / tw).min(r.h / th);
@@ -1086,14 +1112,11 @@ impl Renderer {
         if self.layout_cache.len() > 512 {
             self.layout_cache.clear();
         }
-        let layout = Rc::new(self.text.layout(
-            text,
-            size,
-            weight,
-            max_width,
-            line_height,
-            Align::Left,
-        ));
+        let layout =
+            Rc::new(
+                self.text
+                    .layout(text, size, weight, max_width, line_height, Align::Left),
+            );
         self.layout_cache.insert(key, Rc::clone(&layout));
         layout
     }
@@ -1127,15 +1150,13 @@ impl Renderer {
     fn atlas_entry(&mut self, key: CacheKey) -> Option<(AtlasEntry,)> {
         if let Some(entry) = self.atlas_map.get(&key) {
             return entry.as_ref().map(|e| {
-                (
-                    AtlasEntry {
-                        uv: e.uv,
-                        w: e.w,
-                        h: e.h,
-                        left: e.left,
-                        top: e.top,
-                    },
-                )
+                (AtlasEntry {
+                    uv: e.uv,
+                    w: e.w,
+                    h: e.h,
+                    left: e.left,
+                    top: e.top,
+                },)
             });
         }
         let bitmap = self.text.rasterize(key);
@@ -1180,15 +1201,13 @@ impl Renderer {
             })
         });
         let out = entry.as_ref().map(|e| {
-            (
-                AtlasEntry {
-                    uv: e.uv,
-                    w: e.w,
-                    h: e.h,
-                    left: e.left,
-                    top: e.top,
-                },
-            )
+            (AtlasEntry {
+                uv: e.uv,
+                w: e.w,
+                h: e.h,
+                left: e.left,
+                top: e.top,
+            },)
         });
         self.atlas_map.insert(key, entry);
         out
@@ -1248,11 +1267,7 @@ impl Renderer {
     }
 }
 
-fn compile_program(
-    gl: &glow::Context,
-    vert: &str,
-    frag: &str,
-) -> Result<glow::Program, String> {
+fn compile_program(gl: &glow::Context, vert: &str, frag: &str) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program().map_err(|e| e.to_string())?;
         // Dual dialect: desktop GL 3.3 core, or GLES 3.0 under ANGLE

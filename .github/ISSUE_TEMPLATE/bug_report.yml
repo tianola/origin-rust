@@ -1,0 +1,98 @@
+name: Bug report
+description: Something is broken, wrong, or presents a white/black window.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please check `SUPPORT.md` first — SmartScreen
+        warnings on the unsigned exe, an empty Live TV tab, and "No
+        connection" states are expected behaviour, not bugs.
+
+        **Never paste secrets**: no passwords, API keys, Stremio `authKey`,
+        addon transport URLs with config, Xtream logins, or playlist URLs
+        with credentials — in text or screenshots. If a secret appears in
+        your log at all, do not post it: report privately via the Security
+        tab (see `SECURITY.md`).
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: e.g. 0.6.0 portable zip from GitHub Releases
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Windows 11 is verified; Windows 10 is untested — say which, with build if known.
+      placeholder: "Windows 11 24H2 (build …)"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      description: Only AMD RX 580 + driver 26.5.2 is verified so far; NVIDIA/Intel reports are especially valuable.
+      placeholder: "AMD Radeon RX 580, driver 26.5.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: present
+    attributes:
+      label: Presentation mode (display problems)
+      description: Settings → Presentation, or the present= line in origin-rust.log. Default is PBO; ANGLE presents white on the test RX 580.
+      options:
+        - Default (Auto/PBO)
+        - PBO
+        - GDI
+        - ANGLE
+        - Swap
+        - Not a display problem / don't know
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, starting from launching the app.
+      placeholder: |
+        1. Launch origin-rust.exe
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What actually happened
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: origin-rust.log excerpt (scrubbed)
+      description: |
+        The log sits beside origin-rust.exe. Paste the relevant lines
+        (presentation mode, GL renderer, panic). Check it first and remove
+        anything personal. It should never contain secrets — if it does,
+        stop and report via the Security tab instead.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked SUPPORT.md and this is not documented expected behaviour.
+          required: true
+        - label: I removed all secrets and personal data from this report and any screenshot.
+          required: true
+        - label: I am on the latest release (or I explained why not above).
+          required: false

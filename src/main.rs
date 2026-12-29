@@ -16,12 +16,12 @@ mod cast;
 mod clipboard;
 mod discover;
 mod display;
+mod downloads;
 mod gamepad;
 mod i18n;
-mod livetv;
-mod downloads;
 mod input;
 mod library;
+mod livetv;
 mod net;
 mod player;
 mod ranking;
@@ -52,8 +52,8 @@ use raw_window_handle::HasWindowHandle;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::keyboard::ModifiersState;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::ModifiersState;
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId, WindowLevel};
 
@@ -217,8 +217,8 @@ fn gdi_present(window: &Window, renderer: &Renderer, buf: &mut Vec<u8>, scratch:
     }
 }
 #[cfg(not(windows))]
-fn gdi_present(_window: &Window, _renderer: &Renderer, _buf: &mut Vec<u8>, _scratch: &mut Vec<u8>) {}
-
+fn gdi_present(_window: &Window, _renderer: &Renderer, _buf: &mut Vec<u8>, _scratch: &mut Vec<u8>) {
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PresentMode {
@@ -279,7 +279,13 @@ struct PboPresenter {
 
 #[cfg(windows)]
 impl PboPresenter {
-    fn present(&mut self, window: &Window, renderer: &Renderer, buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    fn present(
+        &mut self,
+        window: &Window,
+        renderer: &Renderer,
+        buf: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) {
         use glow::HasContext;
         let size = window.inner_size();
         let (w, h) = (size.width as i32, size.height as i32);
@@ -301,11 +307,7 @@ impl PboPresenter {
                         }
                     };
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(b));
-                    gl.buffer_data_size(
-                        glow::PIXEL_PACK_BUFFER,
-                        w * h * 4,
-                        glow::STREAM_READ,
-                    );
+                    gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, w * h * 4, glow::STREAM_READ);
                     *pbo = Some(b);
                 }
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
@@ -680,7 +682,11 @@ impl Runner {
         for samples in [0u8] {
             let mut template = ConfigTemplateBuilder::new()
                 .with_single_buffering(false)
-                .with_alpha_size(if self.present == PresentMode::Angle { 8 } else { 0 })
+                .with_alpha_size(if self.present == PresentMode::Angle {
+                    8
+                } else {
+                    0
+                })
                 .with_depth_size(0)
                 .with_stencil_size(0);
             if samples > 0 {
@@ -746,8 +752,8 @@ impl Runner {
         let (bootstrap_window, config) = built.expect("display builder");
         #[cfg(windows)]
         let (window, bootstrap) = {
-            let window = glutin_winit::finalize_window(event_loop, attrs, &config)
-                .expect("finalize window");
+            let window =
+                glutin_winit::finalize_window(event_loop, attrs, &config).expect("finalize window");
             (window, bootstrap_window)
         };
         #[cfg(not(windows))]
@@ -1195,9 +1201,7 @@ impl ApplicationHandler for Runner {
                                 _ => Some(Key::Space),
                             }
                         }
-                        WinitKey::Character(s) => {
-                            s.chars().next().map(Key::Char)
-                        }
+                        WinitKey::Character(s) => s.chars().next().map(Key::Char),
                         _ => None,
                     };
                     if let (Some(key), Some(app)) = (key, &mut self.app) {
@@ -1251,9 +1255,7 @@ impl ApplicationHandler for Runner {
                     }
                     app.viewport = viewport;
                     let draw_start = Instant::now();
-                    let step = if self.args.screenshot.is_some()
-                        && app.screen != Screen::Player
-                    {
+                    let step = if self.args.screenshot.is_some() && app.screen != Screen::Player {
                         1.0 / 60.0
                     } else {
                         dt
@@ -1331,9 +1333,7 @@ impl ApplicationHandler for Runner {
                                 if self.args.screenshot.is_none() {
                                     let spent = now.elapsed();
                                     if spent < Duration::from_micros(16_600) {
-                                        std::thread::sleep(
-                                            Duration::from_micros(16_600) - spent,
-                                        );
+                                        std::thread::sleep(Duration::from_micros(16_600) - spent);
                                     }
                                 }
                                 r
@@ -1347,9 +1347,7 @@ impl ApplicationHandler for Runner {
                                 if self.args.screenshot.is_none() {
                                     let spent = now.elapsed();
                                     if spent < Duration::from_micros(16_600) {
-                                        std::thread::sleep(
-                                            Duration::from_micros(16_600) - spent,
-                                        );
+                                        std::thread::sleep(Duration::from_micros(16_600) - spent);
                                     }
                                 }
                                 Ok(())
@@ -1367,9 +1365,7 @@ impl ApplicationHandler for Runner {
                                 if self.args.screenshot.is_none() {
                                     let spent = now.elapsed();
                                     if spent < Duration::from_micros(16_600) {
-                                        std::thread::sleep(
-                                            Duration::from_micros(16_600) - spent,
-                                        );
+                                        std::thread::sleep(Duration::from_micros(16_600) - spent);
                                     }
                                 }
                                 Ok(())
@@ -1479,7 +1475,10 @@ fn selftest_torrent(magnet: &str, seconds: u64) -> i32 {
     let started_torrent = match outcome {
         Ok(s) => s,
         Err(e) => {
-            println!("SELFTEST FAIL start after {:.1}s: {e}", started.elapsed().as_secs_f64());
+            println!(
+                "SELFTEST FAIL start after {:.1}s: {e}",
+                started.elapsed().as_secs_f64()
+            );
             return 2;
         }
     };
@@ -1528,11 +1527,8 @@ fn selftest_torrent(magnet: &str, seconds: u64) -> i32 {
                             body_bytes += n as u64;
                         } else {
                             pending.extend_from_slice(&buf[..n]);
-                            if let Some(pos) =
-                                pending.windows(4).position(|w| w == b"\r\n\r\n")
-                            {
-                                header =
-                                    String::from_utf8_lossy(&pending[..pos]).into_owned();
+                            if let Some(pos) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header = String::from_utf8_lossy(&pending[..pos]).into_owned();
                                 body_bytes += (pending.len() - pos - 4) as u64;
                                 in_body = true;
                             }
@@ -1558,7 +1554,10 @@ fn selftest_torrent(magnet: &str, seconds: u64) -> i32 {
         started_torrent.file_id,
         started_torrent.file_len,
     );
-    println!("SELFTEST http header: {}", header.lines().next().unwrap_or(""));
+    println!(
+        "SELFTEST http header: {}",
+        header.lines().next().unwrap_or("")
+    );
     println!(
         "SELFTEST first_byte={:.2}s body_bytes={} elapsed={:.1}s peers={} seeders={} down={} progress={}/{}",
         first_byte_secs.unwrap_or(-1.0),
@@ -1663,6 +1662,8 @@ fn main() {
         log_line(&format!("PANIC: {info}"));
     }));
     let args = parse_args();
+    // Clean `.bak` leftovers from a previous portable auto-update.
+    update::cleanup_backups(&update::exe_dir());
     if let Some(magnet) = &args.selftest_torrent {
         if let Some(file) = magnet.strip_prefix("local:") {
             match torrent::selftest_local(std::path::Path::new(file)) {

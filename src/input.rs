@@ -52,16 +52,11 @@ impl TextField {
     /// other control chars are stripped (single-line fields); the
     /// length cap is enforced. Returns true if anything changed.
     pub fn insert(&mut self, text: &str) -> bool {
-        let clean: String = text
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         if clean.is_empty() {
             return false;
         }
-        let room = self
-            .max_chars
-            .saturating_sub(self.value.chars().count());
+        let room = self.max_chars.saturating_sub(self.value.chars().count());
         if room == 0 {
             return false;
         }

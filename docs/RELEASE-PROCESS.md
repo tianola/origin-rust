@@ -1,0 +1,178 @@
+# Release process
+
+How a stranger goes from a fresh clone to a verified Windows release
+of Origin Rust. This documents the process as it actually is today
+(0.6.0 shipped; 0.7.0 in progress), including the gaps. If a step
+here disagrees with a script, the script wins and this doc is a bug —
+please fix it in the same PR.
+
+## What a release is
+
+- **Portable zip** (the shipped artifact):
+  `origin-rust_<version>_windows_portable.zip` containing
+  `origin-rust.exe`, `libmpv-2.dll`, `libEGL.dll`, `libGLESv2.dll`,
+  `assets/fonts/*.ttf`, `README.md`, `LICENSE`,
+  `licenses/LICENSES.chromium.html.gz`, font licence texts, and an
+  in-zip `MANIFEST.sha256` with per-file hashes. A `.sha256` sidecar
+  for the zip itself is published next to it.
+- **NSIS setup exe** (`origin-rust_<version>_windows_setup.exe`):
+  script exists (`installer/origin-rust.nsi`, per-user, no admin,
+  installs to `%LOCALAPPDATA%\Programs\OriginRust`, English+Greek
+  installer UI, uninstaller keeps user data). **Not yet built or
+  shipped** — makensis was unavailable in the build VM for 0.6.0.
+  Building/verifying it is 0.7.0 work; do not announce it until a
+  setup exe has been built, installed, run and uninstalled on a
+  real Windows machine.
+- **Unsigned.** There is no code-signing certificate. SmartScreen
+  will warn; the SHA-256 sidecar is the integrity check. Release
+  notes must say this plainly every time.
+- Release notes per version live in
+  `dist-windows/RELEASE-NOTES-<version>.md` in the working tree and
+  are pasted into the GitHub Release; CHANGELOG.md carries the same
+  history in Keep-a-Changelog form.
+
+## Toolchain (pinned)
+
+The Windows build is a **cross-build from Linux**:
+`x86_64-pc-windows-gnu` with llvm-mingw as linker/dlltool/C compiler
+(ring needs a C compiler). zig cc was tried first and cannot do the
+final link: rustc passes `-nodefaultlibs`, which stops zig
+generating mingw import libraries. Do not "simplify" back to zig.
+
+| Piece | Pin | Notes |
+|---|---|---|
+| Rust | stable via rustup + `rustup target add x86_64-pc-windows-gnu` | Edition 2021. Record `rustc --version` in the release notes/PR |
+| llvm-mingw | `llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64` | Archive SHA-256 `db561734a05eb4a0695d5e901aadd6c1cda74bba4c9e102b677f81c6fd59849a`. Expected at `../toolchain/` relative to the repo (see layout below) |
+| libmpv | shinchiro mpv-winbuild `mpv-dev-x86_64-20261210-git-afd386480c` (mpv v0.42.0-269-gafd386480, client API 2.7) | Archive SHA-256 `9f7cb0c52e4e1297aa5ab2e33fe59273b81646a8d93b9361042d8d4c875d3af5`; `libmpv-2.dll` SHA-256 `0cdea144d82472c0fa7b74e6184d30cbea123d2bcad9f4f8dec9bded4fccb62a`. Plain x86_64 build, **not** `-v3` (needs AVX2) |
+| ANGLE | Electron 43.8.3 pin (`libEGL.dll` + `libGLESv2.dll` + `LICENSES.chromium.html`) | DLL SHA-256: `libEGL.dll` `6684bb1655fd78a3fc448cc1c7e9ce2bd4d5a0cf318fe458fbf75340d95e5554`, `libGLESv2.dll` `7d4828964cd058ca6f355f5dd85e4e65a8c673ea342c992586dd285e14bd3094`. Expected at `../deps/angle/` |
+| Fonts | Inter 4.1 + Noto Sans Arabic (Fontsource) | Fetched by `tools/fetch-fonts.sh`; see DEPENDENCIES.md for the unpinned-`@latest` caveat |
+| NSIS | `makensis` (any recent 3.x) | Only for the setup exe; not yet part of a shipped release |
+
+### Expected local layout (known gap)
+
+`tools/build-windows.sh` expects a project-local layout that a bare
+`git clone` does **not** provide yet:
+
+```
+<parent>/
+  toolchain/llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64/
+  deps/mpv/mpv-dev-x86_64-20261210-git-afd386480c/libmpv-2.dll
+  deps/angle/libEGL.dll, libGLESv2.dll, LICENSES.chromium.html
+  rust/            <- this repository
+```
+
+To reproduce: download the pinned llvm-mingw, shinchiro libmpv and
+Electron archives from their publishers, verify the SHA-256 values
+above before extracting, and unpack into that layout. The script
+warns (does not fail) if the libmpv/ANGLE pieces are missing — a
+release build must treat those warnings as failures and check that
+all three DLLs landed in `dist-windows/`. Automating this fetch
+with hash verification inside the repo is welcome future work; until
+then this paragraph is the honest state.
+
+## Build steps
+
+```sh
+# 1. Fonts (binaries are not in git)
+./tools/fetch-fonts.sh
+
+# 2. Tests first — a release never ships red
+cargo test --release
+
+# 3. Windows cross-build -> dist-windows/origin-rust.exe + DLLs
+./tools/build-windows.sh
+
+# 4. Verify the exe is what you think it is
+file dist-windows/origin-rust.exe        # PE32+ executable x86-64
+sha256sum dist-windows/origin-rust.exe dist-windows/*.dll
+# Imports should be Windows system DLLs + UCRT only
+# (libmpv/ANGLE are loaded at runtime, not linked).
+
+# 5. Package the portable zip + sidecar
+./tools/package-windows.sh
+# -> dist-windows/origin-rust_<version>_windows_portable.zip
+# -> dist-windows/origin-rust_<version>_windows_portable.zip.sha256
+# (version is read from Cargo.toml; stage tree + MANIFEST.sha256
+#  are generated by the script)
+```
+
+Linux sanity build/screenshots (how UI is verified without Windows):
+
+```sh
+cargo run --release
+xvfb-run -s "-screen 0 1920x1080x24" \
+  ./target/release/origin-rust --screenshot /tmp/home.png
+ORIGIN_FIXTURE=1 ./target/release/origin-rust \
+  --screenshot /tmp/signin.png --screen signin   # labelled MOCK DATA
+```
+
+## Installer (once makensis is available)
+
+```sh
+./tools/package-windows.sh          # stage tree must exist first
+makensis installer/origin-rust.nsi  # -> dist-windows/origin-rust_<version>_windows_setup.exe
+sha256sum dist-windows/origin-rust_<version>_windows_setup.exe \
+  > dist-windows/origin-rust_<version>_windows_setup.exe.sha256
+```
+
+Before shipping a setup exe for the first time, verify on a real
+Windows machine: install per-user without admin, desktop + Start
+Menu shortcuts, first launch (SmartScreen wording in release
+notes), uninstall removes the program but keeps
+`%LOCALAPPDATA%\OriginRust\data`. Update `APPVERSION` and the stage
+path in the `.nsi` for each release — they are hardcoded per version
+today.
+
+## Release checklist
+
+1. Bump `version` in `Cargo.toml` (and `APPVERSION`/stage path in
+   `installer/origin-rust.nsi`). Move CHANGELOG *Unreleased* into a
+   dated version section; write `dist-windows/RELEASE-NOTES-<v>.md`
+   (what's new, verified evidence with numbers, known limitations,
+   unsigned/SmartScreen + hash instructions).
+2. `cargo test --release` green; record the count.
+3. Secret scan the tree and the staged zip: no keys, tokens,
+   `authKey`s, real addon URLs, personal data. Fixtures must be
+   labelled mock data. (Every release so far has done this; keep it.)
+4. Build + package as above; verify PE32+ x64, DLL hashes match the
+   pins, zip contents match the manifest, sidecar hash matches the
+   zip.
+5. Screenshot verification: fixture screens for new/changed UI,
+   inspected by a human, including a small size (962×541).
+6. Real-Windows verification when hardware is available: deploy,
+   hash-verify on the PC, interactive launch (default presentation
+   mode must show the UI — no white/black window), `--bench 8` fps,
+   selftests (`--selftest-torrent`, `--selftest-livetv`,
+   `--selftest-watchtogether`, `--selftest-dlna` as relevant).
+   If the display/session state blocks this, say so in the release
+   notes instead of implying it was done.
+7. Commit, push to `main` on `tianola/origin-rust`, then create the
+   GitHub Release: tag `v<version>`, title, release notes, upload
+   the portable zip + `.sha256` sidecar (and setup exe + sidecar
+   once that artifact exists). Read the release back and verify the
+   assets and hashes are the ones you built.
+8. Update README status/version and docs/COMPATIBILITY.md if the
+   verified matrix changed.
+
+## CI
+
+There is deliberately **no GitHub Actions workflow yet**: the
+account's Actions minutes were exhausted in December 2026 and reset
+on **01/01/2027**. After that date, adding CI is planned — at
+minimum `cargo test` on Linux and the Windows cross-build — but it
+must be added with the pinned toolchain above, must not publish
+releases by itself, and must not burn minutes on every push without
+thought. Until CI exists, the checklist above *is* the gate; do not
+skip steps because "CI will catch it".
+
+## Versioning and honesty rules
+
+- Minor version = feature phase; patch = fixes. 0.5.0 was folded
+  into 0.6.0 without a separate binary and the changelog says so —
+  never silently skip or backfill a version.
+- Never announce installer/auto-update/signing/HDR/Chromecast (or
+  anything else) as shipped before the artifact exists and has been
+  verified on real hardware. "In progress" goes under *Unreleased*.
+- Every release note states: unsigned + SmartScreen, ships-empty,
+  unofficial/not affiliated with Stremio, and the honest remaining
+  limitations list.

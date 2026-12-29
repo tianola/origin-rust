@@ -131,7 +131,11 @@ pub fn sanitize_filename(name: &str) -> String {
     } else {
         name
     };
-    let base = no_query.rsplit(['/', '\\']).next().unwrap_or(no_query).trim();
+    let base = no_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(no_query)
+        .trim();
     let cleaned: String = base
         .chars()
         .map(|c| match c {
@@ -289,7 +293,10 @@ mod tests {
     #[test]
     fn sanitize_and_unique() {
         assert_eq!(sanitize_filename("Movie: 1080p?.mkv"), "Movie_ 1080p_.mkv");
-        assert_eq!(sanitize_filename("https://x.example/a/b.mkv?token=1"), "b.mkv");
+        assert_eq!(
+            sanitize_filename("https://x.example/a/b.mkv?token=1"),
+            "b.mkv"
+        );
         assert_eq!(sanitize_filename(""), "download");
         assert_eq!(sanitize_filename("..."), "download");
         let dir = std::env::temp_dir().join(format!("origin-dl-test-{}", std::process::id()));

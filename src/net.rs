@@ -135,9 +135,13 @@ pub enum NetEvent {
         gen: u64,
         outcome: crate::recommendations::TraktPoll,
     },
-    /// Phase 4: GitHub release check (notify only).
+    /// GitHub release check.
     UpdateCheck {
         result: Result<crate::update::UpdateInfo, String>,
+    },
+    /// Update asset downloaded + SHA-256 verified + staged.
+    UpdateDownloaded {
+        result: Result<crate::update::StagedUpdate, String>,
     },
 }
 
@@ -170,6 +174,7 @@ impl std::fmt::Debug for NetEvent {
             NetEvent::TraktCode { .. } => "TraktCode",
             NetEvent::TraktPoll { .. } => "TraktPoll",
             NetEvent::UpdateCheck { .. } => "UpdateCheck",
+            NetEvent::UpdateDownloaded { .. } => "UpdateDownloaded",
         };
         write!(f, "NetEvent::{name}")
     }
@@ -456,9 +461,16 @@ pub fn fetch_streams(
     std::thread::spawn(move || {
         let url = addon::stream_url(&base, &type_, &id);
         let result = get_text_timeout(&client, &url, Duration::from_secs(8))
-            .and_then(|t| addon::StreamResponse::parse(&t).map_err(|_| "bad stream answer".to_string()))
+            .and_then(|t| {
+                addon::StreamResponse::parse(&t).map_err(|_| "bad stream answer".to_string())
+            })
             .map(|r| r.streams);
-        let _ = tx.send(NetEvent::Streams { gen, id, source, result });
+        let _ = tx.send(NetEvent::Streams {
+            gen,
+            id,
+            source,
+            result,
+        });
     });
 }
 
@@ -479,7 +491,11 @@ pub fn fetch_subtitles(
                 addon::SubtitlesResponse::parse(&t).map_err(|_| "bad subtitles answer".to_string())
             })
             .map(|r| r.subtitles);
-        let _ = tx.send(NetEvent::Subtitles { gen, source, result });
+        let _ = tx.send(NetEvent::Subtitles {
+            gen,
+            source,
+            result,
+        });
     });
 }
 
@@ -491,12 +507,16 @@ pub fn fetch_manifest(
     transport_url: String,
 ) {
     std::thread::spawn(move || {
-        let result = get_text_timeout(&client, &transport_url, Duration::from_secs(10))
-            .and_then(|t| {
+        let result =
+            get_text_timeout(&client, &transport_url, Duration::from_secs(10)).and_then(|t| {
                 serde_json::from_str::<serde_json::Value>(&t)
                     .map_err(|_| "that URL did not return a JSON manifest".to_string())
             });
-        let _ = tx.send(NetEvent::ManifestFetch { gen, transport_url, result });
+        let _ = tx.send(NetEvent::ManifestFetch {
+            gen,
+            transport_url,
+            result,
+        });
     });
 }
 
@@ -529,14 +549,19 @@ fn sync_after_auth(
     };
     let mut lib = Library {
         owner: Some(user.id.clone()),
-        items: local_items.into_iter().map(|raw| LibraryItem { raw }).collect(),
+        items: local_items
+            .into_iter()
+            .map(|raw| LibraryItem { raw })
+            .collect(),
     };
     match library::datastore_meta(transport, &auth_key) {
         Ok(remote_meta) => {
             let want: Vec<String> = remote_meta
                 .iter()
                 .filter(|(id, remote_ms)| {
-                    lib.get(id).map(|i| i.mtime_ms() < *remote_ms).unwrap_or(true)
+                    lib.get(id)
+                        .map(|i| i.mtime_ms() < *remote_ms)
+                        .unwrap_or(true)
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
@@ -563,7 +588,11 @@ fn sync_after_auth(
         user,
         descriptors,
         library_items: lib.items.into_iter().map(|i| i.raw).collect(),
-        sync_note: if notes.is_empty() { None } else { Some(notes.join("; ")) },
+        sync_note: if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        },
     }
 }
 
@@ -579,7 +608,9 @@ pub fn sign_in(
     std::thread::spawn(move || {
         let transport = ReqwestTransport { client };
         let result = account::login(&transport, &email, &password)
-            .map(|(auth_key, user)| sync_after_auth(&transport, auth_key, user, local_items, local_owner))
+            .map(|(auth_key, user)| {
+                sync_after_auth(&transport, auth_key, user, local_items, local_owner)
+            })
             .map_err(|e| e.user_message());
         let _ = tx.send(NetEvent::SignIn { gen, result });
     });
@@ -675,15 +706,22 @@ pub fn fetch_discover(
             &base,
             &type_,
             &catalog_id,
-            if extra.is_empty() { None } else { Some(extra.as_str()) },
+            if extra.is_empty() {
+                None
+            } else {
+                Some(extra.as_str())
+            },
         );
-        let result = get_text_timeout(&client, &url, Duration::from_secs(15))
-            .and_then(|t| {
-                addon::CatalogResponse::parse(&t)
-                    .map(|r| r.metas)
-                    .map_err(|_| "that catalog answered something unreadable".to_string())
-            });
-        let _ = tx.send(NetEvent::Discover { gen, append, result });
+        let result = get_text_timeout(&client, &url, Duration::from_secs(15)).and_then(|t| {
+            addon::CatalogResponse::parse(&t)
+                .map(|r| r.metas)
+                .map_err(|_| "that catalog answered something unreadable".to_string())
+        });
+        let _ = tx.send(NetEvent::Discover {
+            gen,
+            append,
+            result,
+        });
     });
 }
 
@@ -767,9 +805,7 @@ pub fn fetch_livetv(
                                 if let Some(epg_url) = &playlist.epg_url {
                                     if let Ok(epg_bytes) = get_bytes(&client, epg_url, 30) {
                                         let plain = livetv::maybe_gunzip(&epg_bytes);
-                                        epg = livetv::parse_xmltv(
-                                            &String::from_utf8_lossy(&plain),
-                                        );
+                                        epg = livetv::parse_xmltv(&String::from_utf8_lossy(&plain));
                                     }
                                 }
                             }
@@ -836,8 +872,16 @@ pub fn fetch_for_you(
         }
         // Interleave movie/tv by rating so the grid mixes both.
         metas.sort_by(|a, b| {
-            let ra = a.imdb_rating.as_deref().and_then(|r| r.parse::<f64>().ok()).unwrap_or(0.0);
-            let rb = b.imdb_rating.as_deref().and_then(|r| r.parse::<f64>().ok()).unwrap_or(0.0);
+            let ra = a
+                .imdb_rating
+                .as_deref()
+                .and_then(|r| r.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let rb = b
+                .imdb_rating
+                .as_deref()
+                .and_then(|r| r.parse::<f64>().ok())
+                .unwrap_or(0.0);
             rb.partial_cmp(&ra).unwrap()
         });
         let result = if metas.is_empty() {
@@ -910,9 +954,7 @@ pub fn trakt_device_code(
             serde_json::json!({"client_id": client_id}),
             None,
         )
-        .and_then(|(status, text)| {
-            crate::recommendations::parse_trakt_device_code(status, &text)
-        });
+        .and_then(|(status, text)| crate::recommendations::parse_trakt_device_code(status, &text));
         let _ = tx.send(NetEvent::TraktCode { gen, result });
     });
 }
@@ -964,7 +1006,7 @@ pub fn trakt_scrobble(
     });
 }
 
-/// GitHub latest-release check (notify only).
+/// GitHub latest-release check.
 pub fn check_update(client: reqwest::blocking::Client, tx: Sender<NetEvent>) {
     std::thread::spawn(move || {
         let result = client
@@ -984,5 +1026,17 @@ pub fn check_update(client: reqwest::blocking::Client, tx: Sender<NetEvent>) {
             })
             .and_then(|t| crate::update::parse_release(&t, env!("CARGO_PKG_VERSION")));
         let _ = tx.send(NetEvent::UpdateCheck { result });
+    });
+}
+
+/// Download + verify + stage an update (explicit user action only).
+pub fn download_update(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    info: crate::update::UpdateInfo,
+) {
+    std::thread::spawn(move || {
+        let result = crate::update::download_and_stage(&client, &info);
+        let _ = tx.send(NetEvent::UpdateDownloaded { result });
     });
 }

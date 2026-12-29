@@ -122,7 +122,9 @@ impl Manifest {
             }
             let (types, prefixes) = match r {
                 ResourceDef::Simple(_) => (&self.types, &self.id_prefixes),
-                ResourceDef::Detailed { types, id_prefixes, .. } => {
+                ResourceDef::Detailed {
+                    types, id_prefixes, ..
+                } => {
                     let types = if types.is_empty() { &self.types } else { types };
                     let prefixes = if id_prefixes.is_empty() {
                         &self.id_prefixes
@@ -264,9 +266,17 @@ pub struct Meta {
     pub description: Option<String>,
     #[serde(default, deserialize_with = "de_string_or_number")]
     pub year: Option<String>,
-    #[serde(default, rename = "releaseInfo", deserialize_with = "de_string_or_number")]
+    #[serde(
+        default,
+        rename = "releaseInfo",
+        deserialize_with = "de_string_or_number"
+    )]
     pub release_info: Option<String>,
-    #[serde(default, rename = "imdbRating", deserialize_with = "de_string_or_number")]
+    #[serde(
+        default,
+        rename = "imdbRating",
+        deserialize_with = "de_string_or_number"
+    )]
     pub imdb_rating: Option<String>,
     #[serde(default, deserialize_with = "de_string_or_number")]
     pub runtime: Option<String>,
@@ -318,8 +328,7 @@ impl Meta {
 
 pub fn format_runtime(mins: u32) -> String {
     if mins >= 60 {
-        format!("{}h {:02}min", mins / 60, mins % 60)
-            .replace(" 00min", " 0min")
+        format!("{}h {:02}min", mins / 60, mins % 60).replace(" 00min", " 0min")
     } else {
         format!("{mins}min")
     }
@@ -594,7 +603,10 @@ mod tests {
         assert!(!s.streams[1].is_direct());
         assert_eq!(s.streams[1].file_idx, Some(0));
         assert!(!s.streams[2].is_direct());
-        assert_eq!(s.streams[0].behavior_hints.binge_group.as_deref(), Some("addon-1080p"));
+        assert_eq!(
+            s.streams[0].behavior_hints.binge_group.as_deref(),
+            Some("addon-1080p")
+        );
     }
 
     #[test]
@@ -610,7 +622,12 @@ mod tests {
             );
         }
         assert_eq!(
-            catalog_url("https://a.example", "movie", "top", Some("genre=Action&skip=100")),
+            catalog_url(
+                "https://a.example",
+                "movie",
+                "top",
+                Some("genre=Action&skip=100")
+            ),
             "https://a.example/catalog/movie/top/genre=Action&skip=100.json"
         );
         assert_eq!(

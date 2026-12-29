@@ -193,10 +193,7 @@ pub fn login<T: ApiTransport>(
 }
 
 pub fn get_user<T: ApiTransport>(transport: &T, auth_key: &str) -> Result<User, ApiError> {
-    let result = transport.post(
-        "getUser",
-        &json!({"type": "GetUser", "authKey": auth_key}),
-    )?;
+    let result = transport.post("getUser", &json!({"type": "GetUser", "authKey": auth_key}))?;
     parse_user(&result)
 }
 
@@ -221,7 +218,10 @@ pub mod mock {
         pub fn new(answers: Vec<(&str, Result<Value, ApiError>)>) -> Self {
             MockTransport {
                 answers: RefCell::new(
-                    answers.into_iter().map(|(m, r)| (m.to_string(), r)).collect(),
+                    answers
+                        .into_iter()
+                        .map(|(m, r)| (m.to_string(), r))
+                        .collect(),
                 ),
                 calls: RefCell::new(Vec::new()),
             }
@@ -247,13 +247,15 @@ mod tests {
 
     #[test]
     fn envelope_success_and_error_with_200() {
-        let ok = parse_envelope(r#"{"result":{"authKey":"k","user":{"_id":"u1","email":"a@b.c"}}}"#)
-            .unwrap();
+        let ok =
+            parse_envelope(r#"{"result":{"authKey":"k","user":{"_id":"u1","email":"a@b.c"}}}"#)
+                .unwrap();
         let (key, user) = parse_login_result(&ok).unwrap();
         assert_eq!(key, "k");
         assert_eq!(user.email, "a@b.c");
-        let err = parse_envelope(r#"{"error":{"code":3,"message":"Wrong passphrase","wrongPass":true}}"#)
-            .unwrap_err();
+        let err =
+            parse_envelope(r#"{"error":{"code":3,"message":"Wrong passphrase","wrongPass":true}}"#)
+                .unwrap_err();
         assert!(err.is_auth_failure());
         assert!(err.user_message().contains("Wrong password"));
         assert!(parse_envelope("<html>502</html>").is_err());

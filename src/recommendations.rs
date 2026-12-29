@@ -268,7 +268,10 @@ mod tests {
             ("Drama".to_string(), 2.0),
             ("Reality-TV".to_string(), 99.0),
         ];
-        assert_eq!(top_genres(&obs, 2), vec!["Drama".to_string(), "Sci-Fi".to_string()]);
+        assert_eq!(
+            top_genres(&obs, 2),
+            vec!["Drama".to_string(), "Sci-Fi".to_string()]
+        );
     }
 
     #[test]
@@ -283,7 +286,9 @@ mod tests {
         );
         // Exact shape verified live with an invalid key (HTTP 401).
         let bad = r#"{"status_code":7,"status_message":"Invalid API key: You must be granted a valid key.","success":false}"#;
-        assert!(parse_tmdb_discover(bad, false).unwrap_err().contains("Invalid API key"));
+        assert!(parse_tmdb_discover(bad, false)
+            .unwrap_err()
+            .contains("Invalid API key"));
         assert_eq!(
             parse_tmdb_imdb_id(r#"{"imdb_id":"tt15239678"}"#).as_deref(),
             Some("tt15239678")

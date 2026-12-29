@@ -58,8 +58,11 @@ type FnErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
 type FnGetPropertyString = unsafe extern "C" fn(*mut mpv_handle, *const c_char) -> *mut c_char;
 type FnFree = unsafe extern "C" fn(*mut c_void);
 type FnTerminateDestroy = unsafe extern "C" fn(*mut mpv_handle);
-type FnRenderContextCreate =
-    unsafe extern "C" fn(*mut *mut mpv_render_context, *mut mpv_handle, *mut MpvRenderParam) -> c_int;
+type FnRenderContextCreate = unsafe extern "C" fn(
+    *mut *mut mpv_render_context,
+    *mut mpv_handle,
+    *mut MpvRenderParam,
+) -> c_int;
 type FnRenderContextRender =
     unsafe extern "C" fn(*mut mpv_render_context, *mut MpvRenderParam) -> c_int;
 type FnRenderContextFree = unsafe extern "C" fn(*mut mpv_render_context);
@@ -141,8 +144,7 @@ impl Player {
                 Err(e) => last_err = format!("{}: {e}", cand.display()),
             }
         }
-        let (lib, library_path) =
-            loaded.ok_or_else(|| format!("libmpv not found ({last_err})"))?;
+        let (lib, library_path) = loaded.ok_or_else(|| format!("libmpv not found ({last_err})"))?;
 
         macro_rules! sym {
             ($name:literal, $ty:ty) => {{
@@ -391,7 +393,10 @@ impl Player {
             .filter(|t| t.kind == kind)
             .collect();
         if tracks.is_empty() {
-            return format!("No {} tracks", if kind == "audio" { "audio" } else { "subtitle" });
+            return format!(
+                "No {} tracks",
+                if kind == "audio" { "audio" } else { "subtitle" }
+            );
         }
         let cur = tracks.iter().position(|t| t.selected);
         // subtitles cycle through off as an extra stop
@@ -405,7 +410,11 @@ impl Player {
                 self.set_string(prop, &tracks[i].id);
                 format!(
                     "{}: {}",
-                    if kind == "audio" { "Audio" } else { "Subtitles" },
+                    if kind == "audio" {
+                        "Audio"
+                    } else {
+                        "Subtitles"
+                    },
                     tracks[i].label()
                 )
             }
@@ -476,7 +485,10 @@ impl Player {
         ];
         let rc = unsafe { (self.fns.render_context_render)(self.render_ctx, params.as_mut_ptr()) };
         if rc < 0 {
-            eprintln!("[origin-rust] mpv_render_context_render: {}", error_text(&self.fns, rc));
+            eprintln!(
+                "[origin-rust] mpv_render_context_render: {}",
+                error_text(&self.fns, rc)
+            );
         }
     }
 }

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Origin Rust — unofficial Origin client, reimplemented in Rust</title>
+<meta name="description" content="Origin Rust is an unofficial, GPL-3.0 reimplementation of the Origin (Stremio Origin / betterstremio Origin) client family in Rust for Windows, with a liquid-glass UI and libmpv playback. Ships empty: bring your own account and addons.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="./">Origin&nbsp;Rust</a>
+  <nav>
+    <a href="#features">Features</a>
+    <a href="#download">Download</a>
+    <a href="#honest">Honest limits</a>
+    <a href="https://github.com/tianola/origin-rust">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <p class="eyebrow">Unofficial · GPL-3.0 · Windows x64 · v0.6.0</p>
+    <h1>The Origin client,<br>reimplemented in Rust.</h1>
+    <p class="lede">
+      A native Windows client in the spirit of Stremio Origin /
+      betterstremio Origin: liquid-glass surfaces over real artwork,
+      spring motion, libmpv playback under the UI chrome — and no web
+      view. It <strong>ships empty</strong>: no account, no keys, no
+      bundled channel lists or pirate addons. Bring your own Stremio
+      account and addons; signed out it runs against public catalogs
+      with a local library.
+    </p>
+    <p class="actions">
+      <a class="btn btn-primary" href="https://github.com/tianola/origin-rust/releases">Download from GitHub Releases</a>
+      <a class="btn btn-glass" href="https://github.com/tianola/origin-rust">Source &amp; docs</a>
+    </p>
+    <p class="fineprint">
+      Portable zip, nothing installed. The exe is <strong>unsigned</strong>,
+      so SmartScreen will warn on first run (More info → Run anyway) —
+      verify the published SHA-256 sidecar first.
+    </p>
+
+    <!-- CSS-only mock of the home composition. No screenshots are
+         embedded: the repo's screenshot images are not stored in git,
+         and this page must never show a broken image. -->
+    <div class="mock" role="img" aria-label="Stylised illustration of the Origin Rust home screen: top bar with centred glass tabs, a large rounded billboard with Play and More info pills, and a row of wide cards.">
+      <div class="mock-topbar">
+        <span class="mock-avatar"></span>
+        <span class="mock-search"></span>
+        <span class="mock-tabs">
+          <span class="mock-tab">Search</span>
+          <span class="mock-tab mock-tab-active">Home</span>
+          <span class="mock-tab">Shows</span>
+          <span class="mock-tab">Movies</span>
+          <span class="mock-tab">Anime</span>
+          <span class="mock-tab">Live TV</span>
+          <span class="mock-tab">My List</span>
+        </span>
+      </div>
+      <div class="mock-billboard">
+        <div class="mock-billboard-meta">
+          <span class="mock-title"></span>
+          <span class="mock-sub"></span>
+          <span class="mock-pills">
+            <span class="mock-pill mock-pill-play">▶ Play</span>
+            <span class="mock-pill mock-pill-glass">More info</span>
+          </span>
+        </div>
+      </div>
+      <div class="mock-row">
+        <span class="mock-card"></span>
+        <span class="mock-card"></span>
+        <span class="mock-card"></span>
+        <span class="mock-card"></span>
+      </div>
+    </div>
+    <p class="caption">Illustration drawn in CSS — real screenshots live in the repository README.</p>
+  </section>
+
+  <section id="features" class="section">
+    <h2>What's in 0.6.0</h2>
+    <div class="grid">
+      <article class="card">
+        <h3>Account &amp; library sync</h3>
+        <p>Liquid-glass Stremio sign-in, real Continue Watching and My
+        List synced with your library, watched toggle, resume. Password
+        never stored; session DPAPI-encrypted for your Windows user.
+        Main profile only — server profiles/PIN have no documented API
+        yet and are not faked.</p>
+      </article>
+      <article class="card">
+        <h3>Your addons, ranked transparently</h3>
+        <p>Install addons by manifest URL; signed in, they sync safely
+        with your account collection. The stream picker asks every
+        installed stream addon in parallel and shows a ★ Best pick with
+        the parsed facts (quality, seeders, size) behind it. Subtitle
+        addons and next-episode included.</p>
+      </article>
+      <article class="card">
+        <h3>Torrent engine &amp; downloads</h3>
+        <p>Pure-Rust librqbit engine: torrent streams and pasted magnets
+        play through libmpv while downloading, with a glass buffering
+        card and a capped cache. Downloads screen with pause/resume
+        for torrent and direct streams.</p>
+      </article>
+      <article class="card">
+        <h3>Live TV — your source</h3>
+        <p>Add your own M3U playlist or Xtream Codes login (DPAPI-stored,
+        never logged): groups, search, favourites, XMLTV EPG now/next,
+        HLS playback. Ships with no channel lists, by design.</p>
+      </article>
+      <article class="card">
+        <h3>Watch Together, For You, Trakt</h3>
+        <p>Direct LAN/VPN room sync with a PIN code (no internet relay
+        yet — the app says so). Recommendations via your own TMDB key;
+        scrobbling via your own Trakt app. No bundled secrets, ever.</p>
+      </article>
+      <article class="card">
+        <h3>Polish: settings, gamepad, PiP, Greek</h3>
+        <p>Presentation mode, cache cap, download folder, English/Ελληνικά,
+        notify-only update check, HDR detection report, XInput gamepad
+        navigation, picture-in-picture, DLNA casting, trailer previews
+        on rest.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="download" class="section">
+    <h2>Download</h2>
+    <div class="panel">
+      <p><strong>Latest release: 0.6.0</strong> —
+      <code>origin-rust_0.6.0_windows_portable.zip</code> on
+      <a href="https://github.com/tianola/origin-rust/releases">GitHub Releases</a>,
+      with a <code>.sha256</code> sidecar. Unzip anywhere and run
+      <code>origin-rust.exe</code>; keep <code>libmpv-2.dll</code> and the
+      ANGLE DLLs beside it. Data lives in
+      <code>%LOCALAPPDATA%\OriginRust\data</code>.</p>
+      <p>The build is <strong>unsigned</strong> (no signing certificate yet),
+      so Windows SmartScreen warns on first run. Verify the SHA-256
+      against the sidecar, then choose <em>More info → Run anyway</em>.
+      Never download this app from third-party sites.</p>
+      <p>Verified on Windows 11 with an AMD RX 580 (PBO presentation,
+      58.8&nbsp;fps measured). NVIDIA/Intel, Windows&nbsp;10 and 4K/HDR
+      output are <strong>untested</strong> — see the compatibility matrix
+      in the repo before assuming. An NSIS installer script exists;
+      a built setup exe has not shipped yet.</p>
+    </div>
+  </section>
+
+  <section id="honest" class="section">
+    <h2>Honest limits</h2>
+    <ul class="limits">
+      <li><strong>Unofficial.</strong> Not affiliated with Stremio; not an official Origin build.</li>
+      <li><strong>Chromecast</strong> is not implemented (DLNA casting works).</li>
+      <li><strong>Profiles with PIN</strong>, QR sign-in and skip-intro are blockers, not faked features.</li>
+      <li><strong>Watch Together</strong> has no internet relay yet — LAN/Tailscale/VPN only.</li>
+      <li><strong>ANGLE presentation</strong> presents white on the test RX 580; the default PBO/GDI path is the verified one.</li>
+      <li><strong>No telemetry.</strong> No analytics, no crash uploads, no ads. The update check only notifies.</li>
+    </ul>
+  </section>
+</main>
+
+<footer>
+  <p>
+    Origin Rust is free software under the
+    <a href="https://github.com/tianola/origin-rust/blob/main/LICENSE">GNU GPL v3</a>.
+    Reference look and behaviour follow Stremio Origin / betterstremio
+    Origin (GPL-3.0, credited). Playback by mpv/libmpv; fonts Inter and
+    Noto Sans Arabic (OFL). This page is static HTML/CSS — no scripts,
+    no trackers, no external assets.
+  </p>
+  <p>
+    <a href="https://github.com/tianola/origin-rust">Repository</a> ·
+    <a href="https://github.com/tianola/origin-rust/releases">Releases</a> ·
+    <a href="https://github.com/tianola/origin-rust/blob/main/SUPPORT.md">Support &amp; FAQ</a> ·
+    <a href="https://github.com/tianola/origin-rust/blob/main/docs/PRIVACY.md">Privacy</a> ·
+    <a href="https://github.com/tianola/origin-rust/blob/main/CHANGELOG.md">Changelog</a>
+  </p>
+</footer>
+</body>
+</html>

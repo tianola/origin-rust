@@ -118,8 +118,8 @@ mod dpapi {
         if ok == 0 || out.pb_data.is_null() {
             return None;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }
-            .to_vec();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(out.pb_data, out.cb_data as usize) }.to_vec();
         unsafe {
             LocalFree(out.pb_data as *mut c_void);
         }
@@ -156,7 +156,8 @@ fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(not(windows))]
 fn unprotect(blob: &[u8]) -> Option<Vec<u8>> {
-    blob.strip_prefix(b"origin-dev-plain-v1:").map(|v| v.to_vec())
+    blob.strip_prefix(b"origin-dev-plain-v1:")
+        .map(|v| v.to_vec())
 }
 
 #[cfg(test)]

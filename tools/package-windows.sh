@@ -11,7 +11,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/licenses" "$STAGE/assets/fonts"
 cp dist-windows/origin-rust.exe dist-windows/libmpv-2.dll \
    dist-windows/libEGL.dll dist-windows/libGLESv2.dll "$STAGE/"
-cp README.md LICENSE "$STAGE/"
+cp README.md LICENSE THIRD-PARTY-NOTICES.md CHANGELOG.md "$STAGE/" 2>/dev/null || cp README.md LICENSE "$STAGE/"
 cp dist-windows/licenses/LICENSES.chromium.html.gz "$STAGE/licenses/"
 cp assets/fonts/*.ttf "$STAGE/assets/fonts/"
 cp assets/fonts/Inter-LICENSE.txt assets/fonts/NotoSansArabic-LICENSE.txt "$STAGE/licenses/" 2>/dev/null || true

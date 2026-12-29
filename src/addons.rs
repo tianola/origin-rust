@@ -37,7 +37,11 @@ pub struct InstalledAddon {
 impl std::fmt::Debug for InstalledAddon {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // transportUrl may embed secrets — name only.
-        write!(f, "InstalledAddon {{ name: {:?}, source: {:?} }}", self.manifest.name, self.source)
+        write!(
+            f,
+            "InstalledAddon {{ name: {:?}, source: {:?} }}",
+            self.manifest.name, self.source
+        )
     }
 }
 
@@ -75,7 +79,11 @@ impl InstalledAddon {
     pub fn from_descriptor(descriptor: Value, source: AddonSource) -> Option<Self> {
         let manifest_value = descriptor.get("manifest")?.clone();
         let manifest: Manifest = serde_json::from_value(manifest_value).ok()?;
-        if descriptor.get("transportUrl").and_then(|v| v.as_str()).is_none() {
+        if descriptor
+            .get("transportUrl")
+            .and_then(|v| v.as_str())
+            .is_none()
+        {
             return None;
         }
         Some(InstalledAddon {
@@ -121,7 +129,9 @@ pub fn validate_install_url(url: &str) -> Result<String, String> {
         Some((p, q)) => (p.to_string(), format!("?{q}")),
         None => (base, String::new()),
     };
-    if path.trim_end_matches('/').ends_with("://") || !path.contains('.') && !path.contains("localhost") {
+    if path.trim_end_matches('/').ends_with("://")
+        || !path.contains('.') && !path.contains("localhost")
+    {
         return Err("That does not look like an addon host URL.".into());
     }
     Ok(format!("{path}/manifest.json{query}"))
@@ -159,7 +169,10 @@ impl Addons {
             .iter()
             .filter(|a| a.source == AddonSource::Local)
         {
-            if !next.iter().any(|a| a.transport_url() == local.transport_url()) {
+            if !next
+                .iter()
+                .any(|a| a.transport_url() == local.transport_url())
+            {
                 next.push(local.clone());
             }
         }
@@ -167,7 +180,8 @@ impl Addons {
     }
 
     pub fn remove_local(&mut self, transport_url: &str) {
-        self.installed.retain(|a| a.transport_url() != transport_url);
+        self.installed
+            .retain(|a| a.transport_url() != transport_url);
     }
 
     pub fn drop_account_entries(&mut self) {
@@ -202,11 +216,12 @@ impl Addons {
             .map(|rows| {
                 rows.iter()
                     .filter_map(|row| {
-                        let source = if row.get("source").and_then(|v| v.as_str()) == Some("account") {
-                            AddonSource::Account
-                        } else {
-                            AddonSource::Local
-                        };
+                        let source =
+                            if row.get("source").and_then(|v| v.as_str()) == Some("account") {
+                                AddonSource::Account
+                            } else {
+                                AddonSource::Local
+                            };
                         InstalledAddon::from_descriptor(row.get("descriptor")?.clone(), source)
                     })
                     .collect()
@@ -336,7 +351,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.host_label(), "a.example");
-        assert!(!format!("{ok:?}").contains("sekret"), "debug must not leak transportUrl");
+        assert!(
+            !format!("{ok:?}").contains("sekret"),
+            "debug must not leak transportUrl"
+        );
     }
 
     #[test]
@@ -345,7 +363,11 @@ mod tests {
             "addonCollectionGet",
             Err(ApiError::Transport("offline".into())),
         )]);
-        let res = account_install(&mock, "key", descriptor("https://a.example/manifest.json", json!({})));
+        let res = account_install(
+            &mock,
+            "key",
+            descriptor("https://a.example/manifest.json", json!({})),
+        );
         assert!(res.is_err());
         assert_eq!(
             mock.calls.borrow().as_slice(),
@@ -361,10 +383,16 @@ mod tests {
             json!({"futureField": {"keep": [1, 2]}}),
         );
         let mock = MockTransport::new(vec![
-            ("addonCollectionGet", Ok(json!({"addons": [existing.clone()], "lastModified": "2026-12-29T00:00:00Z"}))),
+            (
+                "addonCollectionGet",
+                Ok(json!({"addons": [existing.clone()], "lastModified": "2026-12-29T00:00:00Z"})),
+            ),
             ("addonCollectionSet", Ok(json!({"success": true}))),
-            ("addonCollectionGet", Ok(json!({"addons": [existing.clone(),
-                descriptor("https://a.example/manifest.json", json!({}))]}))),
+            (
+                "addonCollectionGet",
+                Ok(json!({"addons": [existing.clone(),
+                descriptor("https://a.example/manifest.json", json!({}))]})),
+            ),
         ]);
         let collection = account_install(
             &mock,
@@ -377,7 +405,11 @@ mod tests {
         assert_eq!(collection[0]["transportName"], "https");
         assert_eq!(
             mock.calls.borrow().as_slice(),
-            ["addonCollectionGet", "addonCollectionSet", "addonCollectionGet"]
+            [
+                "addonCollectionGet",
+                "addonCollectionSet",
+                "addonCollectionGet"
+            ]
         );
     }
 

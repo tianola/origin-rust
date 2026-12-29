@@ -267,7 +267,10 @@ pub fn discover(client: &reqwest::blocking::Client, wait: Duration) -> Vec<CastD
         if let Ok(resp) = client.get(&loc).timeout(Duration::from_secs(4)).send() {
             if let Ok(xml) = resp.text() {
                 if let Some(dev) = parse_device_description(&xml, &loc) {
-                    if !devices.iter().any(|d: &CastDevice| d.control_url == dev.control_url) {
+                    if !devices
+                        .iter()
+                        .any(|d: &CastDevice| d.control_url == dev.control_url)
+                    {
                         devices.push(dev);
                     }
                 }
@@ -313,8 +316,8 @@ pub(crate) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use super::*;
+    use std::io::Write;
 
     const SSDP_RESP: &str = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\nLOCATION: http://192.168.1.50:49152/description.xml\r\nSERVER: Linux/5 UPnP/1.0\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSN: uuid:abc::urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
 
@@ -342,7 +345,11 @@ mod tests {
             resolve_url("http://10.0.0.2:8080/upnp/desc.xml", "ctl"),
             "http://10.0.0.2:8080/upnp/ctl"
         );
-        assert!(parse_device_description("<root><device><friendlyName>X</friendlyName></device></root>", &loc).is_none());
+        assert!(parse_device_description(
+            "<root><device><friendlyName>X</friendlyName></device></root>",
+            &loc
+        )
+        .is_none());
     }
 
     #[test]
@@ -350,7 +357,11 @@ mod tests {
         let env = soap_envelope("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>");
         assert!(env.contains("<u:Play"));
         assert!(env.contains(AVTRANSPORT));
-        let didl = didl_lite("A & B <Film>", "http://192.168.1.2:9/tok/hash/0?a=1&b=2", "video/mp4");
+        let didl = didl_lite(
+            "A & B <Film>",
+            "http://192.168.1.2:9/tok/hash/0?a=1&b=2",
+            "video/mp4",
+        );
         assert!(didl.contains("A &amp; B &lt;Film&gt;"));
         assert!(didl.contains("a=1&amp;b=2"));
     }

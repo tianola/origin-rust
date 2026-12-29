@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Support & FAQ (read first)
+    url: https://github.com/tianola/origin-rust/blob/main/SUPPORT.md
+    about: SmartScreen, white/black window, libmpv missing, account/addons, torrent, Live TV ships empty, logs, how to report a bug.
+  - name: Security vulnerability (private)
+    url: https://github.com/tianola/origin-rust/security/advisories/new
+    about: Never report security problems or leaked secrets in a public issue. Use private vulnerability reporting (see SECURITY.md).
+  - name: Compatibility matrix
+    url: https://github.com/tianola/origin-rust/blob/main/docs/COMPATIBILITY.md
+    about: What is verified (Windows 11 + AMD RX 580, PBO 58.8 fps), known-broken, and untested (NVIDIA/Intel, Windows 10, 4K/HDR).
+  - name: Changelog & roadmap honesty list
+    url: https://github.com/tianola/origin-rust/blob/main/CHANGELOG.md
+    about: What shipped in 0.2.0-0.6.0, and what is only in progress for 0.7.0 (not shipped).

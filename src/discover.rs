@@ -33,9 +33,25 @@ pub struct CatalogSource {
 }
 
 pub const CINEMETA_GENRES: &[&str] = &[
-    "Action", "Adventure", "Animation", "Biography", "Comedy", "Crime",
-    "Documentary", "Drama", "Family", "Fantasy", "History", "Horror",
-    "Mystery", "Romance", "Sci-Fi", "Sport", "Thriller", "War", "Western",
+    "Action",
+    "Adventure",
+    "Animation",
+    "Biography",
+    "Comedy",
+    "Crime",
+    "Documentary",
+    "Drama",
+    "Family",
+    "Fantasy",
+    "History",
+    "Horror",
+    "Mystery",
+    "Romance",
+    "Sci-Fi",
+    "Sport",
+    "Thriller",
+    "War",
+    "Western",
 ];
 
 fn cinemeta_source(label: &str, type_: &str, id: &str, anime: bool) -> CatalogSource {
@@ -59,16 +75,56 @@ pub fn sources_for(mode: DiscoverMode, addons: &Addons) -> Vec<CatalogSource> {
     let mut out = Vec::new();
     match mode {
         DiscoverMode::Anime => {
-            out.push(cinemeta_source("Cinemeta · Animation Shows", "series", "top", true));
-            out.push(cinemeta_source("Cinemeta · Animation Movies", "movie", "top", true));
+            out.push(cinemeta_source(
+                "Cinemeta · Animation Shows",
+                "series",
+                "top",
+                true,
+            ));
+            out.push(cinemeta_source(
+                "Cinemeta · Animation Movies",
+                "movie",
+                "top",
+                true,
+            ));
         }
         DiscoverMode::Catalogue => {
-            out.push(cinemeta_source("Cinemeta · Popular Movies", "movie", "top", false));
-            out.push(cinemeta_source("Cinemeta · Popular Shows", "series", "top", false));
-            out.push(cinemeta_source("Cinemeta · Top Rated Movies", "movie", "imdbRating", false));
-            out.push(cinemeta_source("Cinemeta · Top Rated Shows", "series", "imdbRating", false));
-            out.push(cinemeta_source("Cinemeta · Movies by Year", "movie", "year", false));
-            out.push(cinemeta_source("Cinemeta · Shows by Year", "series", "year", false));
+            out.push(cinemeta_source(
+                "Cinemeta · Popular Movies",
+                "movie",
+                "top",
+                false,
+            ));
+            out.push(cinemeta_source(
+                "Cinemeta · Popular Shows",
+                "series",
+                "top",
+                false,
+            ));
+            out.push(cinemeta_source(
+                "Cinemeta · Top Rated Movies",
+                "movie",
+                "imdbRating",
+                false,
+            ));
+            out.push(cinemeta_source(
+                "Cinemeta · Top Rated Shows",
+                "series",
+                "imdbRating",
+                false,
+            ));
+            out.push(cinemeta_source(
+                "Cinemeta · Movies by Year",
+                "movie",
+                "year",
+                false,
+            ));
+            out.push(cinemeta_source(
+                "Cinemeta · Shows by Year",
+                "series",
+                "year",
+                false,
+            ));
         }
     }
     for addon in &addons.installed {
@@ -84,7 +140,12 @@ pub fn sources_for(mode: DiscoverMode, addons: &Addons) -> Vec<CatalogSource> {
             if mode == DiscoverMode::Anime && !anime {
                 continue;
             }
-            out.push(source_from_catalog(&addon.manifest.name, &addon.base(), cat, anime));
+            out.push(source_from_catalog(
+                &addon.manifest.name,
+                &addon.base(),
+                cat,
+                anime,
+            ));
         }
     }
     out
@@ -110,7 +171,11 @@ fn source_from_catalog(
     CatalogSource {
         label: format!(
             "{addon_name} · {}",
-            if cat.name.is_empty() { &cat.id } else { &cat.name }
+            if cat.name.is_empty() {
+                &cat.id
+            } else {
+                &cat.name
+            }
         ),
         base: base.to_string(),
         type_: cat.type_.clone(),
@@ -215,7 +280,12 @@ fn rating_of(m: &Meta) -> f64 {
 
 /// Local refinement: year + search-within filters the server did not
 /// apply, then the chosen sort. Popular keeps server order.
-pub fn refine(metas: Vec<Meta>, filter: &DiscoverFilter, sort: SortMode, server_searched: bool) -> Vec<Meta> {
+pub fn refine(
+    metas: Vec<Meta>,
+    filter: &DiscoverFilter,
+    sort: SortMode,
+    server_searched: bool,
+) -> Vec<Meta> {
     let q = filter.search.trim().to_lowercase();
     let mut out: Vec<Meta> = metas
         .into_iter()
@@ -223,9 +293,7 @@ pub fn refine(metas: Vec<Meta>, filter: &DiscoverFilter, sort: SortMode, server_
             Some(y) => year_of(m) == y,
             None => true,
         })
-        .filter(|m| {
-            server_searched || q.is_empty() || m.name.to_lowercase().contains(&q)
-        })
+        .filter(|m| server_searched || q.is_empty() || m.name.to_lowercase().contains(&q))
         .collect();
     match sort {
         SortMode::Popular => {}
@@ -270,7 +338,10 @@ mod tests {
         let src = sources_for(DiscoverMode::Anime, &addons);
         assert_eq!(src.len(), 2);
         let f = DiscoverFilter::default();
-        assert_eq!(f.extra_for(&src[0], DiscoverMode::Anime, 0), "genre=Animation");
+        assert_eq!(
+            f.extra_for(&src[0], DiscoverMode::Anime, 0),
+            "genre=Animation"
+        );
         assert_eq!(
             f.extra_for(&src[0], DiscoverMode::Anime, 50),
             "genre=Animation&skip=50"
@@ -283,8 +354,14 @@ mod tests {
         let src = sources_for(DiscoverMode::Catalogue, &addons);
         assert_eq!(src.len(), 6);
         let year_src = src.iter().find(|s| s.catalog_id == "year").unwrap();
-        let f = DiscoverFilter { year: Some(2024), ..Default::default() };
-        assert_eq!(f.extra_for(year_src, DiscoverMode::Catalogue, 0), "genre=2024");
+        let f = DiscoverFilter {
+            year: Some(2024),
+            ..Default::default()
+        };
+        assert_eq!(
+            f.extra_for(year_src, DiscoverMode::Catalogue, 0),
+            "genre=2024"
+        );
         let f2 = DiscoverFilter {
             genre: Some("Sci-Fi".into()),
             search: "dune part".into(),
@@ -319,7 +396,10 @@ mod tests {
         assert!(anime.iter().any(|s| s.label.contains("Top Anime")));
         let cat = sources_for(DiscoverMode::Catalogue, &addons);
         assert!(cat.iter().any(|s| s.label.contains("Popular")));
-        let top = anime.iter().find(|s| s.label.contains("Top Anime")).unwrap();
+        let top = anime
+            .iter()
+            .find(|s| s.label.contains("Top Anime"))
+            .unwrap();
         assert!(top.supports_search);
         assert_eq!(top.genre_options, vec!["Action".to_string()]);
     }
@@ -331,9 +411,16 @@ mod tests {
             meta("tt2", "alpha", "2024", "9.0"),
             meta("tt3", "Alpine", "2024", "8.0"),
         ];
-        let f = DiscoverFilter { year: Some(2024), search: "alp".into(), ..Default::default() };
+        let f = DiscoverFilter {
+            year: Some(2024),
+            search: "alp".into(),
+            ..Default::default()
+        };
         let out = refine(metas.clone(), &f, SortMode::Rating, false);
-        assert_eq!(out.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["tt2", "tt3"]);
+        assert_eq!(
+            out.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["tt2", "tt3"]
+        );
         let out = refine(metas, &DiscoverFilter::default(), SortMode::Name, false);
         assert_eq!(out[0].name, "alpha");
     }
@@ -341,7 +428,10 @@ mod tests {
     #[test]
     fn merge_pages_dedupes() {
         let mut v = vec![meta("tt1", "A", "2020", "7")];
-        let added = merge_pages(&mut v, vec![meta("tt1", "A", "2020", "7"), meta("tt2", "B", "2021", "8")]);
+        let added = merge_pages(
+            &mut v,
+            vec![meta("tt1", "A", "2020", "7"), meta("tt2", "B", "2021", "8")],
+        );
         assert_eq!(added, 1);
         assert_eq!(v.len(), 2);
     }

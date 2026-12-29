@@ -1,5 +1,17 @@
 # Origin (Rust)
 
+[![CI](https://github.com/tianola/origin-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/tianola/origin-rust/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/tianola/origin-rust)](https://github.com/tianola/origin-rust/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+
+**Download:** [latest release](https://github.com/tianola/origin-rust/releases/latest)
+— `origin-rust_X.Y.Z_windows_setup.exe` (per-user installer, no admin)
+or `origin-rust_X.Y.Z_windows_portable.zip` (unzip anywhere).
+Builds are currently **unsigned**, so Windows SmartScreen will warn
+(More info → Run anyway); verify the SHA-256 in `SHA256SUMS.txt` /
+the release asset digest. See [docs/SIGNING.md](docs/SIGNING.md).
+Project page source: [`site/`](site/) (GitHub Pages-ready).
+
 A reimplementation of **Origin** — the native Stremio client family
 (Stremio Origin / betterstremio Origin) — in Rust, targeting Windows 11
 first, developed and verified on Linux.
@@ -20,7 +32,20 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — 0.6.0, honestly (Phase 3 content + Phase 4 polish)
+## Status — 0.7.0, honestly (long-term foundations + installer + auto-update)
+
+New in 0.7.0: NSIS per-user installer (Start Menu, optional desktop
+shortcut, uninstaller, user data preserved), real auto-update
+(Settings → Check for updates: downloads the setup/portable asset,
+verifies SHA-256 against the GitHub release digest, installs only
+when you press Enter, portable swap rolls back on failure, checks
+can be turned off), CI/Dependabot/release automation (first CI run
+after the owner's Actions minutes reset on 01/01/2027 — see
+`.github/workflows/ci.yml`), contributor/security/support docs,
+architecture/release/compatibility/privacy docs, third-party
+notices, and a GitHub Pages-ready site in `site/`.
+
+Everything from 0.6.0 below still applies.
 
 What works today (verified, see "Verification" below):
 

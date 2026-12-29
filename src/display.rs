@@ -22,16 +22,12 @@ pub enum HdrState {
 impl HdrState {
     pub fn label(&self) -> String {
         match self {
-            HdrState::Enabled => {
-                "HDR display detected and enabled in Windows. Video HDR \
+            HdrState::Enabled => "HDR display detected and enabled in Windows. Video HDR \
                  also depends on the stream and mpv output."
-                    .into()
-            }
-            HdrState::SupportedOff => {
-                "HDR-capable display detected, but Windows HDR is off \
+                .into(),
+            HdrState::SupportedOff => "HDR-capable display detected, but Windows HDR is off \
                  (Settings → System → Display → HDR)."
-                    .into()
-            }
+                .into(),
             HdrState::Unsupported => {
                 "No HDR (advanced color) support reported by this display.".into()
             }
@@ -127,11 +123,8 @@ pub fn hdr_state() -> HdrState {
 
     #[link(name = "user32")]
     extern "system" {
-        fn GetDisplayConfigBufferSizes(
-            flags: u32,
-            num_paths: *mut u32,
-            num_modes: *mut u32,
-        ) -> i32;
+        fn GetDisplayConfigBufferSizes(flags: u32, num_paths: *mut u32, num_modes: *mut u32)
+            -> i32;
         fn QueryDisplayConfig(
             flags: u32,
             num_paths: *mut u32,

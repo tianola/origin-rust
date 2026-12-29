@@ -44,14 +44,22 @@ pub fn tr<'a>(lang: &str, en: &'a str) -> &'a str {
         "Watch Together" => "Παρακολούθηση Μαζί",
         "Settings" => "Ρυθμίσεις",
         "Sign out" => "Αποσύνδεση",
-        "Install, remove and sync your addons" => "Εγκατάσταση, αφαίρεση και συγχρονισμός προσθέτων",
-        "Titles you saved, synced with Stremio" => "Τίτλοι που αποθήκευσες, συγχρονισμένοι με το Stremio",
+        "Install, remove and sync your addons" => {
+            "Εγκατάσταση, αφαίρεση και συγχρονισμός προσθέτων"
+        }
+        "Titles you saved, synced with Stremio" => {
+            "Τίτλοι που αποθήκευσες, συγχρονισμένοι με το Stremio"
+        }
         "Torrent and direct downloads on this PC" => "Λήψεις torrent και απευθείας σε αυτό το PC",
-        "Watch in sync with someone on your network" => "Συγχρονισμένη παρακολούθηση στο δίκτυό σου",
+        "Watch in sync with someone on your network" => {
+            "Συγχρονισμένη παρακολούθηση στο δίκτυό σου"
+        }
         "Display, cache, downloads, language" => "Οθόνη, cache, λήψεις, γλώσσα",
         "Remove the session from this PC" => "Αφαίρεση της συνεδρίας από αυτό το PC",
         "Not signed in" => "Χωρίς σύνδεση",
-        "Main profile · library and addons synced" => "Κύριο προφίλ · βιβλιοθήκη και πρόσθετα συγχρονισμένα",
+        "Main profile · library and addons synced" => {
+            "Κύριο προφίλ · βιβλιοθήκη και πρόσθετα συγχρονισμένα"
+        }
         // discover
         "Source" => "Πηγή",
         "Genre" => "Είδος",
