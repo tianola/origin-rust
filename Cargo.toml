@@ -31,7 +31,7 @@ librqbit-sha1-wrapper = { version = "9.1.0", default-features = false, features 
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "fs", "net", "sync"] }
 # Auto-update: SHA-256 digest verification + portable zip extraction.
-sha2 = "0.10"
+sha2 = "0.11"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
