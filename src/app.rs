@@ -17,6 +17,12 @@ use crate::library::{Library, LibraryItem};
 use crate::net::{self, NetEvent, SyncBundle};
 use crate::ranking::{self, StreamClass, StreamFacts};
 use crate::cast::CastDevice;
+use crate::discover::{DiscoverFilter, DiscoverMode, SortMode};
+use crate::i18n::tr;
+use crate::livetv::{Channel, Epg, TvConfig, TvSource};
+use crate::recommendations::ServiceKeys;
+use crate::settings::Settings;
+use crate::watchtogether::{Correction, Session as WtSession, SyncMsg};
 use crate::downloads::{
     DirectOutcome, DirectProgress, DownloadItem, DownloadKind, DownloadState,
 };
@@ -27,7 +33,9 @@ use crate::ui::{Color, Rect, Renderer, Spring, BG, BLACK, WHITE};
 
 pub const TEST_STREAM: &str = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
 
-const TABS: [&str; 6] = ["Home", "Shows", "Movies", "Anime", "Catalogue", "My List"];
+const TABS: [&str; 8] = [
+    "Home", "Shows", "Movies", "Anime", "Catalogue", "Live TV", "For You", "My List",
+];
 const MARGIN: f32 = 48.0;
 const BILLBOARD: Rect = Rect::new(48.0, 112.0, 1824.0, 825.0);
 const CARD_W: f32 = 435.0;
@@ -48,6 +56,11 @@ pub enum Screen {
     MyList,
     Addons,
     Downloads,
+    Discover,
+    LiveTv,
+    ForYou,
+    WatchTogether,
+    Settings,
 }
 
 /// Avatar hit area (draw + click share this; they must not drift).
@@ -247,6 +260,64 @@ pub struct App {
     billboard_id: Option<String>,
     preview_cache: std::collections::HashMap<String, Option<String>>,
     preview_requested: HashSet<String>,
+    // Phase 3: discover / live tv / for you / watch together
+    discover_mode: DiscoverMode,
+    discover_sources: Vec<crate::discover::CatalogSource>,
+    discover_source_idx: usize,
+    discover_filter: DiscoverFilter,
+    discover_sort: SortMode,
+    discover_metas: Vec<Meta>,
+    discover_loading: bool,
+    discover_error: Option<String>,
+    discover_focus: usize,
+    discover_scroll: usize,
+    discover_search_field: TextField,
+    discover_gen: u64,
+    tv_config: TvConfig,
+    tv_channels: Vec<Channel>,
+    tv_epg: Epg,
+    tv_loading: bool,
+    tv_error: Option<String>,
+    tv_group_idx: usize,
+    tv_focus: usize,
+    tv_scroll: usize,
+    tv_search_field: TextField,
+    tv_form_focus: usize, // 0 search, 1.. form fields
+    tv_kind: usize,       // 0 m3u-url, 1 m3u-file, 2 xtream
+    tv_url_field: TextField,
+    tv_user_field: TextField,
+    tv_pass_field: TextField,
+    tv_epg_field: TextField,
+    tv_gen: u64,
+    keys: ServiceKeys,
+    foryou_metas: Vec<Meta>,
+    foryou_loading: bool,
+    foryou_error: Option<String>,
+    foryou_focus: usize,
+    foryou_scroll: usize,
+    foryou_genres: Vec<String>,
+    tmdb_field: TextField,
+    trakt_id_field: TextField,
+    trakt_secret_field: TextField,
+    trakt_status: Option<String>,
+    trakt_user_code: Option<String>,
+    trakt_device_code: Option<String>,
+    trakt_poll_clock: f32,
+    trakt_gen: u64,
+    wt_session: Option<WtSession>,
+    wt_status: String,
+    wt_code_field: TextField,
+    wt_heartbeat: f32,
+    wt_return_player: bool,
+    mylist_filter: usize, // 0 all, 1 movies, 2 shows, 3 watched
+    // Phase 4: settings / i18n / pip / update
+    settings: Settings,
+    settings_focus: usize,
+    download_dir_field: TextField,
+    update_status: Option<String>,
+    hdr_label: String,
+    gamepad_status: String,
+    pub pip_on: bool,
 }
 
 impl App {
@@ -422,6 +493,62 @@ impl App {
             billboard_id: None,
             preview_cache: std::collections::HashMap::new(),
             preview_requested: HashSet::new(),
+            discover_mode: DiscoverMode::Catalogue,
+            discover_sources: Vec::new(),
+            discover_source_idx: 0,
+            discover_filter: DiscoverFilter::default(),
+            discover_sort: SortMode::Popular,
+            discover_metas: Vec::new(),
+            discover_loading: false,
+            discover_error: None,
+            discover_focus: 0,
+            discover_scroll: 0,
+            discover_search_field: TextField::new(false, 80),
+            discover_gen: 0,
+            tv_config: if fixture { TvConfig::default() } else { TvConfig::load() },
+            tv_channels: Vec::new(),
+            tv_epg: Epg::default(),
+            tv_loading: false,
+            tv_error: None,
+            tv_group_idx: 0,
+            tv_focus: 0,
+            tv_scroll: 0,
+            tv_search_field: TextField::new(false, 80),
+            tv_form_focus: 0,
+            tv_kind: 0,
+            tv_url_field: TextField::new(false, 4096),
+            tv_user_field: TextField::new(false, 256),
+            tv_pass_field: TextField::new(true, 256),
+            tv_epg_field: TextField::new(false, 4096),
+            tv_gen: 0,
+            keys: if fixture { ServiceKeys::default() } else { ServiceKeys::load() },
+            foryou_metas: Vec::new(),
+            foryou_loading: false,
+            foryou_error: None,
+            foryou_focus: 0,
+            foryou_scroll: 0,
+            foryou_genres: Vec::new(),
+            tmdb_field: TextField::new(true, 256),
+            trakt_id_field: TextField::new(false, 256),
+            trakt_secret_field: TextField::new(true, 256),
+            trakt_status: None,
+            trakt_user_code: None,
+            trakt_device_code: None,
+            trakt_poll_clock: 0.0,
+            trakt_gen: 0,
+            wt_session: None,
+            wt_status: String::new(),
+            wt_code_field: TextField::new(false, 64),
+            wt_heartbeat: 0.0,
+            wt_return_player: false,
+            mylist_filter: 0,
+            settings: if fixture { Settings::default() } else { Settings::load() },
+            settings_focus: 0,
+            download_dir_field: TextField::new(false, 1024),
+            update_status: None,
+            hdr_label: crate::display::hdr_state().label(),
+            gamepad_status: String::new(),
+            pip_on: false,
         };
         if fixture {
             app.seed_fixture();
@@ -438,8 +565,52 @@ impl App {
                 app.library.owner.clone(),
             );
         }
+        if let Ok(lang) = std::env::var("ORIGIN_LANG") {
+            if lang == "el" || lang == "en" {
+                app.settings.language = lang;
+            }
+        }
+        app.download_dir_field.set(&app.settings.download_dir.clone());
+        if !app.keys.tmdb_key.is_empty() {
+            // Masked field shows bullets only; value never rendered.
+            let k = app.keys.tmdb_key.clone();
+            app.tmdb_field.set(&k);
+        }
+        if !app.keys.trakt_client_id.is_empty() {
+            let id = app.keys.trakt_client_id.clone();
+            app.trakt_id_field.set(&id);
+        }
+        if !app.keys.trakt_client_secret.is_empty() {
+            let sec = app.keys.trakt_client_secret.clone();
+            app.trakt_secret_field.set(&sec);
+        }
+        if !fixture && app.settings.check_updates {
+            net::check_update(app.client.clone(), app.tx.clone());
+        }
         app.rebuild_cw_row();
         app
+    }
+
+    pub fn lang(&self) -> &str {
+        &self.settings.language
+    }
+    fn t<'a>(&self, en: &'a str) -> &'a str {
+        tr(self.lang(), en)
+    }
+    pub fn set_gamepad_status(&mut self, status: String) {
+        self.gamepad_status = status;
+    }
+    pub fn cycle_tab(&mut self, dir: i32) {
+        let n = TABS.len() as i32;
+        let next = ((self.selected_tab as i32 + dir) % n + n) % n;
+        self.select_tab(next as usize);
+    }
+    pub fn open_account(&mut self) {
+        self.screen = if self.signed_in() {
+            Screen::Account
+        } else {
+            Screen::SignIn
+        };
     }
 
     fn next_gen(&mut self) -> u64 {
@@ -455,7 +626,15 @@ impl App {
     pub fn text_input_active(&self) -> bool {
         matches!(
             self.screen,
-            Screen::Search | Screen::SignIn | Screen::Addons | Screen::Downloads
+            Screen::Search
+                | Screen::SignIn
+                | Screen::Addons
+                | Screen::Downloads
+                | Screen::Discover
+                | Screen::LiveTv
+                | Screen::ForYou
+                | Screen::WatchTogether
+                | Screen::Settings
         )
             && self.picker.is_none()
     }
@@ -687,6 +866,77 @@ impl App {
             paused: false,
             error: None,
         });
+        // Phase 3 fixture: discover grid, live channels + EPG, For You.
+        let grid_meta = |id: &str, name: &str, type_: &str, year: &str, rating: &str| Meta {
+            id: id.into(),
+            type_: type_.into(),
+            name: name.into(),
+            poster: Some(format!("https://images.metahub.space/poster/medium/{id}/img")),
+            background: Some(format!(
+                "https://images.metahub.space/background/medium/{id}/img"
+            )),
+            year: Some(year.into()),
+            imdb_rating: Some(rating.into()),
+            genres: vec!["Animation".into(), "Action".into()],
+            ..Default::default()
+        };
+        self.discover_mode = DiscoverMode::Anime;
+        self.discover_sources =
+            crate::discover::sources_for(DiscoverMode::Anime, &self.addons);
+        self.discover_metas = vec![
+            grid_meta("tt2560140", "Attack on Titan", "series", "2013", "9.1"),
+            grid_meta("tt9335498", "Demon Slayer", "series", "2019", "8.6"),
+            grid_meta("tt0388629", "One Piece", "series", "1999", "9.0"),
+            grid_meta("tt0245429", "Spirited Away", "movie", "2001", "8.6"),
+            grid_meta("tt5311514", "Your Name", "movie", "2016", "8.4"),
+            grid_meta("tt12343534", "Jujutsu Kaisen", "series", "2020", "8.5"),
+            grid_meta("tt0877057", "Death Note", "series", "2006", "8.9"),
+            grid_meta("tt1355642", "Fullmetal Alchemist: Brotherhood", "series", "2009", "9.1"),
+        ];
+        self.foryou_genres = vec!["Drama".into(), "Sci-Fi".into()];
+        self.foryou_metas = vec![
+            grid_meta("tt15239678", "Dune: Part Two", "movie", "2024", "8.2"),
+            grid_meta("tt0903747", "Breaking Bad", "series", "2008", "9.5"),
+            grid_meta("tt0816692", "Interstellar", "movie", "2014", "8.7"),
+            grid_meta("tt0944947", "Game of Thrones", "series", "2011", "9.2"),
+        ];
+        self.tmdb_field.set("mock-tmdb-key-fixture");
+        self.tv_config.sources = vec![TvSource {
+            kind: "m3u-url".into(),
+            location: "https://mock.example/playlist.m3u".into(),
+            ..Default::default()
+        }];
+        let now_ms = crate::storage::now_epoch_ms();
+        let ch = |name: &str, group: &str, tvg: &str| Channel {
+            name: name.into(),
+            url: "https://mock.example/live.m3u8".into(),
+            group: group.into(),
+            logo: None,
+            tvg_id: Some(tvg.into()),
+        };
+        self.tv_channels = vec![
+            ch("ERT1 HD (mock)", "Greek", "ert1.gr"),
+            ch("ERT2 (mock)", "Greek", "ert2.gr"),
+            ch("World News (mock)", "News", "news.int"),
+            ch("Cinema Channel (mock)", "Movies", "cinema.int"),
+            ch("Sport Live (mock)", "Sport", "sport.int"),
+        ];
+        self.tv_epg.programmes = vec![
+            crate::livetv::Programme {
+                channel: "ert1.gr".into(),
+                title: "Evening News (mock)".into(),
+                start_ms: now_ms - 1_800_000,
+                stop_ms: now_ms + 1_800_000,
+            },
+            crate::livetv::Programme {
+                channel: "ert1.gr".into(),
+                title: "Greek Film (mock)".into(),
+                start_ms: now_ms + 1_800_000,
+                stop_ms: now_ms + 7_200_000,
+            },
+        ];
+        self.wt_status =
+            "Room 192.168.1.5-54321-1234 (mock) · waiting for guest…".into();
         self.cast_devices = vec![CastDevice {
             name: "Living Room TV (mock)".into(),
             location: "http://192.168.1.50:49152/description.xml".into(),
@@ -1001,6 +1251,152 @@ impl App {
                 });
                 self.preview_cache.insert(id, url);
             }
+            NetEvent::Discover { gen, append, result } => {
+                if gen == self.discover_gen {
+                    self.discover_loading = false;
+                    match result {
+                        Ok(metas) => {
+                            let server_searched = self
+                                .discover_sources
+                                .get(self.discover_source_idx)
+                                .map(|s| s.supports_search)
+                                .unwrap_or(false);
+                            let refined = crate::discover::refine(
+                                metas,
+                                &self.discover_filter.clone(),
+                                self.discover_sort,
+                                server_searched,
+                            );
+                            if append {
+                                crate::discover::merge_pages(
+                                    &mut self.discover_metas,
+                                    refined,
+                                );
+                            } else {
+                                self.discover_metas = refined;
+                                self.discover_focus = 0;
+                                self.discover_scroll = 0;
+                            }
+                            self.discover_error = None;
+                        }
+                        Err(e) => self.discover_error = Some(e),
+                    }
+                }
+            }
+            NetEvent::LiveTv { gen, result } => {
+                if gen == self.tv_gen {
+                    self.tv_loading = false;
+                    match result {
+                        Ok((channels, epg, note)) => {
+                            self.tv_channels = channels;
+                            self.tv_epg = epg;
+                            self.tv_focus = 0;
+                            self.tv_scroll = 0;
+                            self.tv_error =
+                                if note.is_empty() { None } else { Some(note) };
+                        }
+                        Err(e) => self.tv_error = Some(e),
+                    }
+                }
+            }
+            NetEvent::ForYou { gen, result } => {
+                if gen == self.gen {
+                    self.foryou_loading = false;
+                    match result {
+                        Ok(metas) => {
+                            self.foryou_metas = metas;
+                            self.foryou_error = None;
+                            self.foryou_focus = 0;
+                            self.foryou_scroll = 0;
+                        }
+                        Err(e) => self.foryou_error = Some(e),
+                    }
+                }
+            }
+            NetEvent::TmdbResolved { mut meta, imdb_id } => {
+                if let Some(tt) = imdb_id {
+                    meta.id = tt;
+                    meta.poster = Some(format!(
+                        "https://images.metahub.space/poster/medium/{}/img",
+                        meta.id
+                    ));
+                    self.open_detail(meta);
+                } else {
+                    self.toast(
+                        "TMDB has no IMDb id for this title, so addons cannot play it yet"
+                            .into(),
+                    );
+                    self.open_detail(meta);
+                }
+            }
+            NetEvent::TraktCode { gen, result } => {
+                if gen == self.trakt_gen {
+                    match result {
+                        Ok(code) => {
+                            self.trakt_user_code = Some(code.user_code.clone());
+                            self.trakt_device_code = Some(code.device_code);
+                            self.trakt_poll_clock = 0.0;
+                            self.trakt_status = Some(format!(
+                                "Open {} and enter {}",
+                                if code.verification_url.is_empty() {
+                                    crate::recommendations::TRAKT_ACTIVATE.to_string()
+                                } else {
+                                    code.verification_url
+                                },
+                                code.user_code
+                            ));
+                            open_external(crate::recommendations::TRAKT_ACTIVATE);
+                        }
+                        Err(e) => self.trakt_status = Some(e),
+                    }
+                }
+            }
+            NetEvent::TraktPoll { gen, outcome } => {
+                if gen == self.trakt_gen {
+                    use crate::recommendations::TraktPoll;
+                    match outcome {
+                        TraktPoll::Tokens(tokens) => {
+                            self.keys.trakt_access_token = tokens.access_token;
+                            self.keys.trakt_refresh_token = tokens.refresh_token;
+                            if !self.fixture {
+                                self.keys.save();
+                            }
+                            self.trakt_device_code = None;
+                            self.trakt_user_code = None;
+                            self.trakt_status =
+                                Some("Trakt connected — playback will scrobble.".into());
+                            self.toast("Trakt connected".into());
+                        }
+                        TraktPoll::Denied => {
+                            self.trakt_device_code = None;
+                            self.trakt_status =
+                                Some("Trakt connection was denied in the browser.".into());
+                        }
+                        TraktPoll::Expired => {
+                            self.trakt_device_code = None;
+                            self.trakt_status =
+                                Some("Trakt code expired — connect again.".into());
+                        }
+                        TraktPoll::Pending => {}
+                    }
+                }
+            }
+            NetEvent::UpdateCheck { result } => match result {
+                Ok(info) if info.newer => {
+                    self.update_status = Some(format!(
+                        "Origin {} is available: {}",
+                        info.latest, info.url
+                    ));
+                    self.toast(format!("Update available: Origin {}", info.latest));
+                }
+                Ok(info) => {
+                    self.update_status =
+                        Some(format!("You are on the latest release ({}).", info.latest));
+                }
+                Err(e) => {
+                    self.update_status = Some(format!("Update check: {e}"));
+                }
+            },
             NetEvent::Image { url, result } => match result {
                 Ok(img) => {
                     renderer.upload_image(&url, img.width, img.height, &img.rgba);
@@ -2248,6 +2644,473 @@ impl App {
         }
     }
 
+
+    // ---- Phase 3: discover / live tv / for you / watch together ----
+
+    fn open_discover(&mut self, mode: DiscoverMode) {
+        self.discover_mode = mode;
+        self.discover_sources = crate::discover::sources_for(mode, &self.addons);
+        self.discover_source_idx = 0;
+        self.discover_filter = DiscoverFilter::default();
+        self.discover_search_field.clear();
+        self.screen = Screen::Discover;
+        self.fetch_discover(false);
+    }
+
+    fn fetch_discover(&mut self, append: bool) {
+        let Some(source) = self.discover_sources.get(self.discover_source_idx).cloned() else {
+            self.discover_error = Some("No catalog source available".into());
+            return;
+        };
+        if self.fixture {
+            return; // fixture grid already seeded, labelled MOCK
+        }
+        self.discover_gen += 1;
+        let gen = self.discover_gen;
+        self.discover_loading = true;
+        self.discover_error = None;
+        let skip = if append { self.discover_metas.len() } else { 0 };
+        let extra = self
+            .discover_filter
+            .extra_for(&source, self.discover_mode, skip);
+        net::fetch_discover(
+            self.client.clone(),
+            self.tx.clone(),
+            gen,
+            append,
+            source.base,
+            source.type_,
+            source.catalog_id,
+            extra,
+        );
+    }
+
+    fn discover_cycle_genre(&mut self) {
+        let options: Vec<String> = self
+            .discover_sources
+            .get(self.discover_source_idx)
+            .map(|s| s.genre_options.clone())
+            .unwrap_or_default();
+        if options.is_empty() {
+            self.toast("This catalog declares no genres".into());
+            return;
+        }
+        let next = match &self.discover_filter.genre {
+            None => Some(options[0].clone()),
+            Some(cur) => {
+                let idx = options.iter().position(|g| g == cur).unwrap_or(0);
+                if idx + 1 >= options.len() {
+                    None
+                } else {
+                    Some(options[idx + 1].clone())
+                }
+            }
+        };
+        self.discover_filter.genre = next;
+        self.fetch_discover(false);
+    }
+
+    fn discover_cycle_year(&mut self) {
+        // None -> current year -> ... -> 1990 -> None
+        self.discover_filter.year = match self.discover_filter.year {
+            None => Some(2026),
+            Some(y) if y > 1990 => Some(y - 1),
+            Some(_) => None,
+        };
+        // Year catalogs need the year as extra; top catalogs filter locally.
+        self.fetch_discover(false);
+    }
+
+    fn open_livetv(&mut self) {
+        self.screen = Screen::LiveTv;
+        if !self.fixture && self.tv_channels.is_empty() && !self.tv_config.sources.is_empty() {
+            self.reload_livetv();
+        }
+    }
+
+    fn reload_livetv(&mut self) {
+        if self.fixture {
+            return;
+        }
+        self.tv_gen += 1;
+        let gen = self.tv_gen;
+        self.tv_loading = true;
+        self.tv_error = None;
+        net::fetch_livetv(
+            self.client.clone(),
+            self.tx.clone(),
+            gen,
+            self.tv_config.clone(),
+        );
+    }
+
+    fn tv_groups(&self) -> Vec<String> {
+        let mut groups = vec!["All".to_string(), "Favourites".to_string()];
+        groups.extend(crate::livetv::groups(&self.tv_channels));
+        groups
+    }
+
+    fn tv_visible(&self) -> Vec<Channel> {
+        let groups = self.tv_groups();
+        let group = groups
+            .get(self.tv_group_idx)
+            .map(|s| s.as_str())
+            .unwrap_or("All");
+        crate::livetv::visible(
+            &self.tv_channels,
+            group,
+            self.tv_search_field.value(),
+            &self.tv_config.favourites,
+        )
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
+    fn tv_add_source(&mut self) {
+        let location = self.tv_url_field.value().trim().to_string();
+        if location.is_empty() {
+            self.tv_error = Some(match self.tv_kind {
+                1 => "Type or paste the M3U file path first.".into(),
+                2 => "Type your Xtream server address first.".into(),
+                _ => "Paste your M3U playlist URL first.".into(),
+            });
+            return;
+        }
+        let kind = ["m3u-url", "m3u-file", "xtream"][self.tv_kind.min(2)];
+        if kind == "xtream"
+            && (self.tv_user_field.value().trim().is_empty()
+                || self.tv_pass_field.value().is_empty())
+        {
+            self.tv_error = Some("Xtream needs your username and password.".into());
+            return;
+        }
+        self.tv_config.sources.push(TvSource {
+            kind: kind.to_string(),
+            location,
+            username: self.tv_user_field.value().trim().to_string(),
+            password: self.tv_pass_field.value().to_string(),
+            epg_url: self.tv_epg_field.value().trim().to_string(),
+        });
+        if !self.fixture {
+            self.tv_config.save();
+        }
+        self.tv_url_field.clear();
+        self.tv_pass_field.clear();
+        self.tv_epg_field.clear();
+        self.tv_form_focus = 0;
+        self.toast("Live TV source added".into());
+        self.reload_livetv();
+    }
+
+    fn tv_play(&mut self, channel: Channel) {
+        let meta = Meta {
+            id: channel.tvg_id.clone().unwrap_or_else(|| channel.name.clone()),
+            type_: "tv".into(),
+            name: channel.name.clone(),
+            poster: channel.logo.clone(),
+            ..Default::default()
+        };
+        let url = channel.url.clone();
+        let title = channel.name.clone();
+        self.start_playback(&meta, None, title, &url, "Live TV".into(), Vec::new());
+    }
+
+    /// Genres the user actually watches: library/history items carry
+    /// genres (stored from meta), weighted by progress; home rows
+    /// fill gaps for items saved before genres were stored.
+    fn watched_genres(&self) -> Vec<String> {
+        let mut obs: Vec<(String, f64)> = Vec::new();
+        for item in &self.library.items {
+            let weight = if item.in_my_list() {
+                2.0
+            } else if item.in_continue_watching() {
+                3.0
+            } else {
+                1.0
+            };
+            if let Some(genres) = item.raw.get("genres").and_then(|g| g.as_array()) {
+                for g in genres.iter().filter_map(|g| g.as_str()) {
+                    obs.push((g.to_string(), weight));
+                }
+            } else {
+                for row in &self.rows {
+                    if let Some(meta) = row.metas.iter().find(|m| m.id == item.id()) {
+                        for g in meta.genres() {
+                            obs.push((g.clone(), weight));
+                        }
+                    }
+                }
+            }
+        }
+        crate::recommendations::top_genres(&obs, 3)
+    }
+
+    fn open_foryou(&mut self) {
+        self.screen = Screen::ForYou;
+        self.foryou_genres = self.watched_genres();
+        if !self.fixture && !self.keys.tmdb_key.is_empty() && self.foryou_metas.is_empty() {
+            self.refresh_foryou();
+        }
+    }
+
+    fn refresh_foryou(&mut self) {
+        if self.keys.tmdb_key.trim().is_empty() {
+            self.foryou_error = Some(
+                "Add your own TMDB API key below — Origin ships without one.".into(),
+            );
+            return;
+        }
+        if self.fixture {
+            return;
+        }
+        self.foryou_genres = self.watched_genres();
+        let genres = if self.foryou_genres.is_empty() {
+            vec!["Drama".to_string()]
+        } else {
+            self.foryou_genres.clone()
+        };
+        self.gen += 1;
+        let gen = self.gen;
+        self.foryou_loading = true;
+        self.foryou_error = None;
+        net::fetch_for_you(
+            self.client.clone(),
+            self.tx.clone(),
+            gen,
+            self.keys.tmdb_key.clone(),
+            genres,
+        );
+    }
+
+    fn save_tmdb_key(&mut self) {
+        self.keys.tmdb_key = self.tmdb_field.value().trim().to_string();
+        if !self.fixture {
+            self.keys.save();
+        }
+        self.toast(if self.keys.tmdb_key.is_empty() {
+            "TMDB key removed".into()
+        } else {
+            "TMDB key saved on this PC".into()
+        });
+        self.refresh_foryou();
+    }
+
+    fn trakt_connect(&mut self) {
+        self.keys.trakt_client_id = self.trakt_id_field.value().trim().to_string();
+        self.keys.trakt_client_secret = self.trakt_secret_field.value().trim().to_string();
+        if !self.fixture {
+            self.keys.save();
+        }
+        if self.keys.trakt_client_id.is_empty() || self.keys.trakt_client_secret.is_empty() {
+            self.trakt_status = Some(
+                "Register your own free Trakt app at trakt.tv/oauth/applications, \
+                 then paste its client ID and secret here. Origin never bundles \
+                 another client's secret."
+                    .into(),
+            );
+            return;
+        }
+        self.trakt_gen += 1;
+        let gen = self.trakt_gen;
+        self.trakt_status = Some("Asking Trakt for a device code…".into());
+        net::trakt_device_code(
+            self.client.clone(),
+            self.tx.clone(),
+            gen,
+            self.keys.trakt_client_id.clone(),
+        );
+    }
+
+    fn trakt_scrobble(&self, action: &'static str) {
+        if self.fixture
+            || self.keys.trakt_access_token.is_empty()
+            || self.keys.trakt_client_id.is_empty()
+        {
+            return;
+        }
+        let (Some(meta), Some(player)) = (&self.player_meta, &self.player) else {
+            return;
+        };
+        if !meta.id.starts_with("tt") {
+            return;
+        }
+        let pos = player.position().unwrap_or(0.0);
+        let dur = player.duration().unwrap_or(0.0);
+        let pct = if dur > 0.0 { pos / dur * 100.0 } else { 0.0 };
+        let (season, episode) = match &self.player_episode {
+            Some(ep) => (ep.season, ep.episode),
+            None => (None, None),
+        };
+        net::trakt_scrobble(
+            self.client.clone(),
+            self.keys.trakt_client_id.clone(),
+            self.keys.trakt_access_token.clone(),
+            action,
+            crate::recommendations::scrobble_body(&meta.id, season, episode, pct),
+        );
+    }
+
+    fn wt_host(&mut self) {
+        match WtSession::host() {
+            Ok(session) => {
+                self.wt_status = format!(
+                    "Room {} · share this code on your network, then press Play. \
+                     Guests sync to you.",
+                    session.code
+                );
+                self.wt_session = Some(session);
+            }
+            Err(e) => self.wt_status = e,
+        }
+    }
+
+    fn wt_join(&mut self) {
+        let code = self.wt_code_field.value().trim().to_string();
+        if code.is_empty() {
+            self.wt_status = "Type the room code from the host first.".into();
+            return;
+        }
+        match WtSession::join(&code) {
+            Ok(session) => {
+                self.wt_status = format!("Joined room {code} · waiting for host state…");
+                self.wt_session = Some(session);
+            }
+            Err(e) => self.wt_status = e,
+        }
+    }
+
+    fn wt_broadcast(&self, kind: &str) {
+        if let Some(session) = &self.wt_session {
+            let (pos, paused) = self
+                .player
+                .as_ref()
+                .map(|p| (p.position().unwrap_or(0.0), p.paused()))
+                .unwrap_or((0.0, true));
+            let mut msg = SyncMsg::state(pos, paused, &self.player_title);
+            msg.kind = kind.to_string();
+            session.send(&msg);
+        }
+    }
+
+    /// Drain Watch Together messages + heartbeat; called every frame.
+    fn wt_poll(&mut self, dt: f32) {
+        // Trakt device poll (5 s cadence while a code is pending).
+        if self.trakt_device_code.is_some() {
+            self.trakt_poll_clock += dt;
+            if self.trakt_poll_clock >= 5.0 {
+                self.trakt_poll_clock = 0.0;
+                if let Some(code) = self.trakt_device_code.clone() {
+                    net::trakt_poll(
+                        self.client.clone(),
+                        self.tx.clone(),
+                        self.trakt_gen,
+                        self.keys.trakt_client_id.clone(),
+                        self.keys.trakt_client_secret.clone(),
+                        code,
+                    );
+                }
+            }
+        }
+        let Some(session) = &self.wt_session else { return };
+        self.wt_heartbeat += dt;
+        if self.wt_heartbeat >= 2.0 {
+            self.wt_heartbeat = 0.0;
+            if session.is_host && self.screen == Screen::Player {
+                self.wt_broadcast("state");
+            }
+        }
+        let mut msgs = Vec::new();
+        while let Ok(msg) = session.rx.try_recv() {
+            msgs.push(msg);
+        }
+        for msg in msgs {
+            match msg.kind.as_str() {
+                "hello" => {
+                    self.wt_status = "Guest joined · syncing playback.".into();
+                    self.toast("Watch Together: guest joined".into());
+                    self.wt_broadcast("state");
+                }
+                "state" | "play" | "pause" | "seek" => {
+                    if let Some(player) = &self.player {
+                        let correction = crate::watchtogether::correction(
+                            player.position().unwrap_or(0.0),
+                            player.paused(),
+                            &msg,
+                        );
+                        match correction {
+                            Correction::SeekTo(pos) => player.seek_absolute(pos),
+                            Correction::SetPaused(p) => player.set_paused(p),
+                            Correction::SeekAndPause(pos, p) => {
+                                player.seek_absolute(pos);
+                                player.set_paused(p);
+                            }
+                            Correction::None => {}
+                        }
+                    }
+                    if !msg.title.is_empty() && self.screen != Screen::Player {
+                        self.wt_status = format!(
+                            "Host is watching {} at {} — open the same title and press Play.",
+                            msg.title,
+                            crate::player::format_time(msg.position)
+                        );
+                    }
+                }
+                "bye" => {
+                    self.wt_status = "Peer disconnected.".into();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn mylist_filtered(&self) -> Vec<(Meta, f32, bool)> {
+        self.library
+            .my_list()
+            .iter()
+            .filter(|i| match self.mylist_filter {
+                1 => i.type_() == "movie",
+                2 => i.type_() == "series",
+                3 => i.is_watched(),
+                _ => true,
+            })
+            .map(|i| (i.to_meta(), i.progress_frac(), i.is_watched()))
+            .collect()
+    }
+
+    fn settings_action(&mut self, idx: usize) {
+        match idx {
+            0 => {
+                self.settings.cycle_present();
+                self.toast("Presentation applies on next launch".into());
+            }
+            1 => self.settings.cycle_cache(),
+            2 => {
+                self.settings.download_dir =
+                    self.download_dir_field.value().trim().to_string();
+                self.toast("Download folder saved".into());
+            }
+            3 => {
+                self.settings.language =
+                    if self.settings.language == "el" { "en" } else { "el" }.to_string();
+            }
+            4 => {
+                self.settings.check_updates = !self.settings.check_updates;
+                if self.settings.check_updates {
+                    net::check_update(self.client.clone(), self.tx.clone());
+                }
+            }
+            5 => {
+                self.hdr_label = crate::display::hdr_state().label();
+                self.toast("Display re-checked".into());
+            }
+            _ => {}
+        }
+        if !self.fixture {
+            self.settings.save();
+        }
+    }
+
     pub fn back(&mut self) {
         match self.screen {
             Screen::Player => {
@@ -2268,7 +3131,7 @@ impl App {
                     self.screen = Screen::Home;
                 }
                 if self.screen == Screen::MyList {
-                    self.selected_tab = 5;
+                    self.selected_tab = 7;
                 }
             }
             Screen::Home => {}
@@ -2285,6 +3148,22 @@ impl App {
                 self.persist_downloads();
                 self.screen = Screen::Home;
                 self.selected_tab = 0;
+            }
+            Screen::Discover | Screen::LiveTv | Screen::ForYou => {
+                self.screen = Screen::Home;
+                self.selected_tab = 0;
+            }
+            Screen::WatchTogether => {
+                if self.wt_return_player && self.player.is_some() {
+                    self.screen = Screen::Player;
+                } else {
+                    self.screen = Screen::Home;
+                    self.selected_tab = 0;
+                }
+                self.wt_return_player = false;
+            }
+            Screen::Settings => {
+                self.screen = Screen::Account;
             }
         }
     }
@@ -2362,28 +3241,31 @@ impl App {
             Screen::Account => match key {
                 Key::Escape => self.back(),
                 Key::Up => self.account_focus = self.account_focus.saturating_sub(1),
-                Key::Down => self.account_focus = (self.account_focus + 1).min(3),
+                Key::Down => self.account_focus = (self.account_focus + 1).min(5),
                 Key::Enter | Key::Space => self.account_action(self.account_focus),
                 _ => {}
             },
             Screen::MyList => match key {
                 Key::Escape => self.back(),
+                Key::Char('c') | Key::Char('C') => {
+                    self.mylist_filter = (self.mylist_filter + 1) % 4;
+                    self.mylist_focus = 0;
+                }
                 Key::Left => self.mylist_focus = self.mylist_focus.saturating_sub(1),
                 Key::Right => {
-                    let max = self.library.my_list().len().saturating_sub(1);
+                    let max = self.mylist_filtered().len().saturating_sub(1);
                     self.mylist_focus = (self.mylist_focus + 1).min(max);
                 }
                 Key::Down => {
-                    let max = self.library.my_list().len().saturating_sub(1);
+                    let max = self.mylist_filtered().len().saturating_sub(1);
                     self.mylist_focus = (self.mylist_focus + 4).min(max);
                 }
                 Key::Up => self.mylist_focus = self.mylist_focus.saturating_sub(4),
                 Key::Enter => {
                     let meta = self
-                        .library
-                        .my_list()
+                        .mylist_filtered()
                         .get(self.mylist_focus)
-                        .map(|i| i.to_meta());
+                        .map(|(m, _, _)| m.clone());
                     if let Some(m) = meta {
                         self.open_detail(m);
                     }
@@ -2464,6 +3346,259 @@ impl App {
                 Key::Up => self.search_focus = self.search_focus.saturating_sub(4),
                 _ => {}
             },
+            Screen::Discover => match key {
+                Key::Escape => self.back(),
+                Key::Tab => {
+                    if !self.discover_sources.is_empty() {
+                        self.discover_source_idx =
+                            (self.discover_source_idx + 1) % self.discover_sources.len();
+                        self.fetch_discover(false);
+                    }
+                }
+                Key::Enter => {
+                    if self.discover_search_field.value().trim()
+                        != self.discover_filter.search
+                    {
+                        self.discover_filter.search =
+                            self.discover_search_field.value().trim().to_string();
+                        self.fetch_discover(false);
+                    } else if let Some(m) =
+                        self.discover_metas.get(self.discover_focus).cloned()
+                    {
+                        self.open_detail(m);
+                    }
+                }
+                Key::Left if self.discover_search_field.is_empty() => {
+                    self.discover_focus = self.discover_focus.saturating_sub(1);
+                }
+                Key::Right if self.discover_search_field.is_empty() => {
+                    let max = self.discover_metas.len().saturating_sub(1);
+                    self.discover_focus = (self.discover_focus + 1).min(max);
+                }
+                Key::Down => {
+                    let max = self.discover_metas.len().saturating_sub(1);
+                    self.discover_focus = (self.discover_focus + 4).min(max);
+                    if self.discover_focus >= self.discover_scroll + 8 {
+                        self.discover_scroll = self.discover_focus + 1 - 8;
+                    }
+                    if self.discover_focus + 8 >= self.discover_metas.len()
+                        && !self.discover_loading
+                    {
+                        self.fetch_discover(true);
+                    }
+                }
+                Key::Up => {
+                    self.discover_focus = self.discover_focus.saturating_sub(4);
+                    if self.discover_focus < self.discover_scroll {
+                        self.discover_scroll = self.discover_focus;
+                    }
+                }
+                Key::Char('g') | Key::Char('G')
+                    if self.discover_search_field.is_empty() =>
+                {
+                    self.discover_cycle_genre();
+                }
+                Key::Char('y') | Key::Char('Y')
+                    if self.discover_search_field.is_empty() =>
+                {
+                    self.discover_cycle_year();
+                }
+                Key::Char('o') | Key::Char('O')
+                    if self.discover_search_field.is_empty() =>
+                {
+                    self.discover_sort = self.discover_sort.next();
+                    let metas = std::mem::take(&mut self.discover_metas);
+                    self.discover_metas = crate::discover::refine(
+                        metas,
+                        &DiscoverFilter::default(),
+                        self.discover_sort,
+                        true,
+                    );
+                }
+                Key::Char('l') | Key::Char('L')
+                    if self.discover_search_field.is_empty() =>
+                {
+                    self.fetch_discover(true);
+                }
+                other => {
+                    Self::field_key(&mut self.discover_search_field, &other);
+                }
+            },
+            Screen::LiveTv => match key {
+                Key::Escape => self.back(),
+                Key::Tab => {
+                    self.tv_form_focus = (self.tv_form_focus + 1) % 5;
+                }
+                Key::Enter => {
+                    if self.tv_form_focus == 0 {
+                        let visible = self.tv_visible();
+                        if let Some(ch) = visible.get(self.tv_focus).cloned() {
+                            self.tv_play(ch);
+                        }
+                    } else {
+                        self.tv_add_source();
+                    }
+                }
+                Key::Up if self.tv_form_focus == 0 => {
+                    self.tv_focus = self.tv_focus.saturating_sub(1);
+                    if self.tv_focus < self.tv_scroll {
+                        self.tv_scroll = self.tv_focus;
+                    }
+                }
+                Key::Down if self.tv_form_focus == 0 => {
+                    let max = self.tv_visible().len().saturating_sub(1);
+                    self.tv_focus = (self.tv_focus + 1).min(max);
+                    if self.tv_focus >= self.tv_scroll + 8 {
+                        self.tv_scroll = self.tv_focus + 1 - 8;
+                    }
+                }
+                Key::Left if self.tv_form_focus == 0 && self.tv_search_field.is_empty() => {
+                    let n = self.tv_groups().len();
+                    self.tv_group_idx = (self.tv_group_idx + n - 1) % n;
+                    self.tv_focus = 0;
+                    self.tv_scroll = 0;
+                }
+                Key::Right if self.tv_form_focus == 0 && self.tv_search_field.is_empty() => {
+                    let n = self.tv_groups().len();
+                    self.tv_group_idx = (self.tv_group_idx + 1) % n;
+                    self.tv_focus = 0;
+                    self.tv_scroll = 0;
+                }
+                Key::Char('f') | Key::Char('F')
+                    if self.tv_form_focus == 0 && self.tv_search_field.is_empty() =>
+                {
+                    let visible = self.tv_visible();
+                    if let Some(ch) = visible.get(self.tv_focus) {
+                        let key = ch.fav_key();
+                        if !self.tv_config.favourites.remove(&key) {
+                            self.tv_config.favourites.insert(key);
+                        }
+                        if !self.fixture {
+                            self.tv_config.save();
+                        }
+                    }
+                }
+                Key::Char('k') | Key::Char('K') if self.tv_form_focus > 0 => {
+                    self.tv_kind = (self.tv_kind + 1) % 3;
+                }
+                Key::Char('r') | Key::Char('R')
+                    if self.tv_form_focus == 0 && self.tv_search_field.is_empty() =>
+                {
+                    self.reload_livetv();
+                }
+                other => match self.tv_form_focus {
+                    0 => {
+                        Self::field_key(&mut self.tv_search_field, &other);
+                        self.tv_focus = 0;
+                        self.tv_scroll = 0;
+                    }
+                    1 => {
+                        Self::field_key(&mut self.tv_url_field, &other);
+                    }
+                    2 => {
+                        Self::field_key(&mut self.tv_user_field, &other);
+                    }
+                    3 => {
+                        Self::field_key(&mut self.tv_pass_field, &other);
+                    }
+                    _ => {
+                        Self::field_key(&mut self.tv_epg_field, &other);
+                    }
+                },
+            },
+            Screen::ForYou => match key {
+                Key::Escape => self.back(),
+                Key::Tab => {
+                    self.settings_focus = (self.settings_focus + 1) % 4;
+                }
+                Key::Enter => match self.settings_focus {
+                    0 => {
+                        if let Some(m) = self.foryou_metas.get(self.foryou_focus).cloned() {
+                            if m.id.starts_with("tmdb:") {
+                                net::resolve_tmdb(
+                                    self.client.clone(),
+                                    self.tx.clone(),
+                                    self.keys.tmdb_key.clone(),
+                                    m,
+                                );
+                                self.toast("Resolving title…".into());
+                            } else {
+                                self.open_detail(m);
+                            }
+                        }
+                    }
+                    1 => self.save_tmdb_key(),
+                    _ => self.trakt_connect(),
+                },
+                Key::Left if self.settings_focus == 0 => {
+                    self.foryou_focus = self.foryou_focus.saturating_sub(1);
+                }
+                Key::Right if self.settings_focus == 0 => {
+                    let max = self.foryou_metas.len().saturating_sub(1);
+                    self.foryou_focus = (self.foryou_focus + 1).min(max);
+                }
+                Key::Down if self.settings_focus == 0 => {
+                    let max = self.foryou_metas.len().saturating_sub(1);
+                    self.foryou_focus = (self.foryou_focus + 4).min(max);
+                    if self.foryou_focus >= self.foryou_scroll + 8 {
+                        self.foryou_scroll = self.foryou_focus + 1 - 8;
+                    }
+                }
+                Key::Up if self.settings_focus == 0 => {
+                    self.foryou_focus = self.foryou_focus.saturating_sub(4);
+                    if self.foryou_focus < self.foryou_scroll {
+                        self.foryou_scroll = self.foryou_focus;
+                    }
+                }
+                other => match self.settings_focus {
+                    1 => {
+                        Self::field_key(&mut self.tmdb_field, &other);
+                    }
+                    2 => {
+                        Self::field_key(&mut self.trakt_id_field, &other);
+                    }
+                    3 => {
+                        Self::field_key(&mut self.trakt_secret_field, &other);
+                    }
+                    _ => {}
+                },
+            },
+            Screen::WatchTogether => match key {
+                Key::Escape => self.back(),
+                Key::Char('h') | Key::Char('H') if self.wt_code_field.is_empty() => {
+                    self.wt_host();
+                }
+                Key::Enter => self.wt_join(),
+                Key::Char('x') | Key::Char('X') if self.wt_code_field.is_empty() => {
+                    self.wt_session = None;
+                    self.wt_status = "Disconnected.".into();
+                }
+                other => {
+                    Self::field_key(&mut self.wt_code_field, &other);
+                }
+            },
+            Screen::Settings => match key {
+                Key::Escape => self.back(),
+                Key::Up => {
+                    self.settings_focus = self.settings_focus.saturating_sub(1);
+                }
+                Key::Down => {
+                    self.settings_focus = (self.settings_focus + 1).min(5);
+                }
+                Key::Enter | Key::Space => {
+                    let idx = self.settings_focus;
+                    self.settings_action(idx);
+                }
+                Key::Left | Key::Right => {
+                    let idx = self.settings_focus;
+                    self.settings_action(idx);
+                }
+                other => {
+                    if self.settings_focus == 2 {
+                        Self::field_key(&mut self.download_dir_field, &other);
+                    }
+                }
+            },
             Screen::Home => self.home_key(key),
             Screen::Detail => match key {
                 Key::Escape => self.back(),
@@ -2491,16 +3626,20 @@ impl App {
                     } else if let Some(p) = &self.player {
                         let paused = p.paused();
                         p.set_paused(!paused);
+                        self.wt_broadcast(if paused { "play" } else { "pause" });
+                        self.trakt_scrobble(if paused { "start" } else { "pause" });
                     }
                 }
                 Key::Left => {
                     if let Some(p) = &self.player {
                         p.seek_relative(-10.0);
+                        self.wt_broadcast("seek");
                     }
                 }
                 Key::Right => {
                     if let Some(p) = &self.player {
                         p.seek_relative(10.0);
+                        self.wt_broadcast("seek");
                     }
                 }
                 Key::Char('a') | Key::Char('A') => {
@@ -2583,6 +3722,18 @@ impl App {
                 Key::Char('d') | Key::Char('D') => {
                     self.screen = Screen::Downloads;
                 }
+                Key::Char('w') | Key::Char('W') => {
+                    self.wt_return_player = true;
+                    self.screen = Screen::WatchTogether;
+                }
+                Key::Char('i') | Key::Char('I') => {
+                    self.pip_on = !self.pip_on;
+                    self.toast(if self.pip_on {
+                        "Picture in picture on".into()
+                    } else {
+                        "Picture in picture off".into()
+                    });
+                }
                 _ => {}
             },
         }
@@ -2651,9 +3802,14 @@ impl App {
             0 => self.screen = Screen::Addons,
             1 => {
                 self.screen = Screen::MyList;
-                self.selected_tab = 5;
+                self.selected_tab = 7;
             }
             2 => self.screen = Screen::Downloads,
+            3 => {
+                self.wt_return_player = false;
+                self.screen = Screen::WatchTogether;
+            }
+            4 => self.screen = Screen::Settings,
             _ => self.sign_out(),
         }
     }
@@ -2800,6 +3956,33 @@ impl App {
             self.episode_scroll = (self.episode_scroll - delta_y * 72.0).max(0.0);
             return;
         }
+        if self.screen == Screen::Discover {
+            let max = self.discover_metas.len().saturating_sub(8);
+            if delta_y < 0.0 {
+                self.discover_scroll = (self.discover_scroll + 4).min(max);
+            } else if delta_y > 0.0 {
+                self.discover_scroll = self.discover_scroll.saturating_sub(4);
+            }
+            return;
+        }
+        if self.screen == Screen::ForYou {
+            let max = self.foryou_metas.len().saturating_sub(8);
+            if delta_y < 0.0 {
+                self.foryou_scroll = (self.foryou_scroll + 4).min(max);
+            } else if delta_y > 0.0 {
+                self.foryou_scroll = self.foryou_scroll.saturating_sub(4);
+            }
+            return;
+        }
+        if self.screen == Screen::LiveTv {
+            let max = self.tv_visible().len().saturating_sub(8);
+            if delta_y < 0.0 {
+                self.tv_scroll = (self.tv_scroll + 1).min(max);
+            } else if delta_y > 0.0 {
+                self.tv_scroll = self.tv_scroll.saturating_sub(1);
+            }
+            return;
+        }
         if self.screen == Screen::Home {
             self.scroll_y_target =
                 (self.scroll_y_target - delta_y * 90.0).clamp(0.0, self.max_scroll());
@@ -2897,7 +4080,7 @@ impl App {
                 }
             }
             Screen::Account => {
-                for i in 0..4 {
+                for i in 0..6 {
                     if account_row_rect(i).contains(x, y) {
                         self.account_focus = i;
                         self.account_action(i);
@@ -2906,7 +4089,8 @@ impl App {
                 }
             }
             Screen::MyList => {
-                let metas: Vec<Meta> = self.library.my_list().iter().map(|i| i.to_meta()).collect();
+                let metas: Vec<Meta> =
+                    self.mylist_filtered().into_iter().map(|(m, _, _)| m).collect();
                 for (i, m) in metas.iter().enumerate().take(12) {
                     if search_card_rect(i).contains(x, y) {
                         self.mylist_focus = i;
@@ -2974,6 +4158,132 @@ impl App {
                 }
                 if Rect::new(560.0, 150.0, 800.0, 84.0).contains(x, y) {
                     self.submit_search();
+                }
+            }
+            Screen::Discover => {
+                for vis in 0..8 {
+                    let i = self.discover_scroll + vis;
+                    if grid_card_rect(vis).contains(x, y) {
+                        if let Some(m) = self.discover_metas.get(i).cloned() {
+                            self.discover_focus = i;
+                            self.open_detail(m);
+                        }
+                        return;
+                    }
+                }
+                // filter chips row
+                for chip in 0..5 {
+                    if chip_rect(chip).contains(x, y) {
+                        match chip {
+                            0 => {
+                                if !self.discover_sources.is_empty() {
+                                    self.discover_source_idx = (self.discover_source_idx + 1)
+                                        % self.discover_sources.len();
+                                    self.fetch_discover(false);
+                                }
+                            }
+                            1 => self.discover_cycle_genre(),
+                            2 => self.discover_cycle_year(),
+                            3 => {
+                                self.discover_sort = self.discover_sort.next();
+                                let metas = std::mem::take(&mut self.discover_metas);
+                                self.discover_metas = crate::discover::refine(
+                                    metas,
+                                    &DiscoverFilter::default(),
+                                    self.discover_sort,
+                                    true,
+                                );
+                            }
+                            _ => self.fetch_discover(true),
+                        }
+                        return;
+                    }
+                }
+            }
+            Screen::LiveTv => {
+                let visible = self.tv_visible();
+                for vis in 0..8 {
+                    let i = self.tv_scroll + vis;
+                    if tv_row_rect(vis).contains(x, y) {
+                        if let Some(ch) = visible.get(i).cloned() {
+                            self.tv_focus = i;
+                            self.tv_play(ch);
+                        }
+                        return;
+                    }
+                }
+                if tv_add_button_rect().contains(x, y) {
+                    self.tv_add_source();
+                    return;
+                }
+                for f in 0..5 {
+                    if tv_field_rect(f).contains(x, y) {
+                        self.tv_form_focus = f;
+                        return;
+                    }
+                }
+            }
+            Screen::ForYou => {
+                for vis in 0..8 {
+                    let i = self.foryou_scroll + vis;
+                    if grid_card_rect(vis).contains(x, y) {
+                        if let Some(m) = self.foryou_metas.get(i).cloned() {
+                            self.foryou_focus = i;
+                            if m.id.starts_with("tmdb:") {
+                                net::resolve_tmdb(
+                                    self.client.clone(),
+                                    self.tx.clone(),
+                                    self.keys.tmdb_key.clone(),
+                                    m,
+                                );
+                            } else {
+                                self.open_detail(m);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if foryou_save_rect().contains(x, y) {
+                    self.save_tmdb_key();
+                    return;
+                }
+                if foryou_refresh_rect().contains(x, y) {
+                    self.refresh_foryou();
+                    return;
+                }
+                if trakt_connect_rect().contains(x, y) {
+                    self.trakt_connect();
+                    return;
+                }
+                for f in 1..4 {
+                    if foryou_field_rect(f).contains(x, y) {
+                        self.settings_focus = f;
+                        return;
+                    }
+                }
+            }
+            Screen::WatchTogether => {
+                if wt_host_rect().contains(x, y) {
+                    self.wt_host();
+                    return;
+                }
+                if wt_join_rect().contains(x, y) {
+                    self.wt_join();
+                    return;
+                }
+                if wt_disconnect_rect().contains(x, y) {
+                    self.wt_session = None;
+                    self.wt_status = "Disconnected.".into();
+                    return;
+                }
+            }
+            Screen::Settings => {
+                for i in 0..6 {
+                    if settings_row_rect(i).contains(x, y) {
+                        self.settings_focus = i;
+                        self.settings_action(i);
+                        return;
+                    }
                 }
             }
             Screen::Home => {
@@ -3111,6 +4421,15 @@ impl App {
                     self.screen = Screen::Downloads;
                     return;
                 }
+                if watch_button_rect().contains(x, y) {
+                    self.wt_return_player = true;
+                    self.screen = Screen::WatchTogether;
+                    return;
+                }
+                if pip_button_rect().contains(x, y) {
+                    self.pip_on = !self.pip_on;
+                    return;
+                }
                 let bar = self.progress_rect();
                 if bar.inset(-14.0).contains(x, y) {
                     if let Some(p) = &self.player {
@@ -3128,7 +4447,28 @@ impl App {
     }
 
     pub fn select_tab_for_screenshot(&mut self) {
-        self.selected_tab = 5;
+        self.selected_tab = match self.screen {
+            Screen::Discover => {
+                if self.discover_mode == DiscoverMode::Anime { 3 } else { 4 }
+            }
+            Screen::LiveTv => 5,
+            Screen::ForYou => 6,
+            Screen::MyList => 7,
+            _ => 0,
+        };
+    }
+    pub fn prepare_screenshot_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+        match screen {
+            Screen::Discover => {
+                self.discover_mode = DiscoverMode::Anime;
+            }
+            Screen::ForYou => {
+                self.settings_focus = 0;
+            }
+            _ => {}
+        }
+        self.select_tab_for_screenshot();
     }
 
     fn select_tab(&mut self, tab: usize) {
@@ -3148,12 +4488,15 @@ impl App {
                 self.scroll_y_target =
                     (ROWS_Y + ROW_PITCH - 170.0).clamp(0.0, self.max_scroll());
             }
-            5 => {
+            3 => self.open_discover(DiscoverMode::Anime),
+            4 => self.open_discover(DiscoverMode::Catalogue),
+            5 => self.open_livetv(),
+            6 => self.open_foryou(),
+            7 => {
                 self.screen = Screen::MyList;
             }
             _ => {
                 self.screen = Screen::Home;
-                self.toast(format!("{} arrives in a later phase", TABS[tab]));
             }
         }
     }
@@ -3198,7 +4541,7 @@ impl App {
         let mut widths = Vec::new();
         let mut total = 64.0; // search icon slot
         for tab in TABS {
-            let w = renderer.text_width(tab, 31.0, FontWeight::Medium) + 68.0;
+            let w = renderer.text_width(self.t(tab), 27.0, FontWeight::Medium) + 38.0;
             widths.push(w);
             total += w + 14.0;
         }
@@ -3264,6 +4607,7 @@ impl App {
             }
         }
         self.update_preview(dt);
+        self.wt_poll(dt);
         // Torrent stats refresh (2 Hz) + first-frame measurement.
         if let Some(tp) = &mut self.torrent_playback {
             tp.play_clock += dt;
@@ -3340,6 +4684,36 @@ impl App {
                 renderer.composite();
                 self.draw_search_glass(renderer, dt);
             }
+            Screen::Discover => {
+                renderer.begin(self.viewport, BG);
+                self.draw_discover_scene(renderer);
+                renderer.composite();
+                self.draw_discover_glass(renderer, dt);
+            }
+            Screen::LiveTv => {
+                renderer.begin(self.viewport, BG);
+                self.draw_livetv_scene(renderer);
+                renderer.composite();
+                self.draw_livetv_glass(renderer, dt);
+            }
+            Screen::ForYou => {
+                renderer.begin(self.viewport, BG);
+                self.draw_foryou_scene(renderer);
+                renderer.composite();
+                self.draw_foryou_glass(renderer, dt);
+            }
+            Screen::WatchTogether => {
+                renderer.begin(self.viewport, BG);
+                self.draw_watch_scene(renderer);
+                renderer.composite();
+                self.draw_watch_glass(renderer, dt);
+            }
+            Screen::Settings => {
+                renderer.begin(self.viewport, BG);
+                self.draw_settings_scene(renderer);
+                renderer.composite();
+                self.draw_settings_glass(renderer, dt);
+            }
             Screen::Player => {
                 renderer.begin(self.viewport, BLACK);
                 if let Some(p) = &self.player {
@@ -3393,6 +4767,510 @@ impl App {
     }
 
     // ---- Phase 1 screens ---------------------------------------------
+
+    // ---- Phase 3/4 screens -------------------------------------------
+
+    fn draw_grid_cards(&mut self, r: &mut Renderer, metas: &[Meta], scroll: usize, focus: usize) {
+        for vis in 0..8 {
+            let i = scroll + vis;
+            let Some(meta) = metas.get(i) else { break };
+            let rect = grid_card_rect(vis);
+            self.ensure_image(r, &meta.background, 720);
+            self.ensure_image(r, &meta.poster, 540);
+            if i == focus {
+                r.shadow(rect, 18.0, 34.0, BLACK.alpha(0.6));
+            }
+            r.rect(rect, 18.0, Color::rgb(30, 30, 36));
+            let has = meta
+                .background
+                .as_ref()
+                .map(|u| r.image_cover(u, rect, 18.0, 1.0))
+                .unwrap_or(false)
+                || meta
+                    .poster
+                    .as_ref()
+                    .map(|u| r.image_cover(u, rect, 18.0, 1.0))
+                    .unwrap_or(false);
+            if !has {
+                let t = r.ellipsize(&meta.name, 28.0, FontWeight::SemiBold, rect.w - 40.0);
+                r.text(&t, rect.x + 20.0, rect.y + rect.h - 50.0, 28.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+            }
+            let title = r.ellipsize(&meta.name, 26.0, FontWeight::Medium, rect.w - 6.0);
+            r.text(&title, rect.x + 2.0, rect.y + rect.h + 10.0, 26.0, FontWeight::Medium, WHITE.alpha(if i == focus { 1.0 } else { 0.88 }), None);
+            let sub = format!(
+                "{}{}{}",
+                meta.type_,
+                meta.year_label().map(|y| format!(" · {y}")).unwrap_or_default(),
+                meta.imdb_rating
+                    .as_ref()
+                    .map(|v| format!(" · IMDb {v}"))
+                    .unwrap_or_default()
+            );
+            r.text(&sub, rect.x + 2.0, rect.y + rect.h + 42.0, 22.0, FontWeight::Regular, WHITE.alpha(0.5), None);
+        }
+    }
+
+    fn draw_chip(&mut self, r: &mut Renderer, rect: Rect, label: &str, active: bool) {
+        r.glass(
+            rect,
+            28.0,
+            Color::rgba(255, 255, 255, if active { 52 } else { 26 }),
+        );
+        let shown = r.ellipsize(label, 24.0, FontWeight::SemiBold, rect.w - 36.0);
+        let w = r.text_width(&shown, 24.0, FontWeight::SemiBold);
+        r.text(&shown, rect.x + (rect.w - w) / 2.0, rect.y + 15.0, 24.0, FontWeight::SemiBold, WHITE, None);
+    }
+
+    fn draw_discover_scene(&mut self, r: &mut Renderer) {
+        self.draw_backdrop(r);
+        self.draw_top_bar_scene(r, true);
+        let title = match self.discover_mode {
+            DiscoverMode::Anime => self.t("Anime"),
+            DiscoverMode::Catalogue => self.t("Catalogue"),
+        };
+        r.text(title, MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+        if self.discover_loading {
+            r.text(self.t("Loading…"), 420.0, 140.0, 26.0, FontWeight::Medium, WHITE.alpha(0.7), None);
+        }
+        if let Some(err) = self.discover_error.clone() {
+            r.text_lh(
+                &format!("Catalog failed: {err}\nTab changes source · Esc back"),
+                MARGIN,
+                320.0,
+                28.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.8),
+                Some(1400.0),
+                1.4,
+            );
+        } else if self.discover_metas.is_empty() && !self.discover_loading {
+            r.text(
+                "Nothing here with these filters. G genre · Y year · Tab source.",
+                MARGIN,
+                320.0,
+                28.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.7),
+                None,
+            );
+        }
+        let metas = self.discover_metas.clone();
+        self.draw_grid_cards(r, &metas, self.discover_scroll, self.discover_focus);
+    }
+
+    fn draw_discover_glass(&mut self, r: &mut Renderer, dt: f32) {
+        let source_label = self
+            .discover_sources
+            .get(self.discover_source_idx)
+            .map(|s| s.label.clone())
+            .unwrap_or_else(|| "—".into());
+        let genre_label = self
+            .discover_filter
+            .genre
+            .clone()
+            .unwrap_or_else(|| self.t("All genres").to_string());
+        let year_label = self
+            .discover_filter
+            .year
+            .map(|y| y.to_string())
+            .unwrap_or_else(|| self.t("All years").to_string());
+        let chips = [
+            format!("{}: {source_label}", self.t("Source")),
+            format!("{}: {genre_label}", self.t("Genre")),
+            format!("{}: {year_label}", self.t("Year")),
+            format!("{}: {}", self.t("Sort"), self.discover_sort.label()),
+            self.t("Load more").to_string(),
+        ];
+        for (i, label) in chips.iter().enumerate() {
+            self.draw_chip(r, chip_rect(i), label, i == 0);
+        }
+        let field = self.discover_search_field.clone();
+        self.draw_field(
+            r,
+            Rect::new(1240.0, 118.0, 632.0, 60.0),
+            &field,
+            self.t("Search in this catalogue…"),
+            true,
+        );
+        if self.discover_focus < self.discover_metas.len()
+            && self.discover_focus >= self.discover_scroll
+            && self.discover_focus < self.discover_scroll + 8
+        {
+            let rect = grid_card_rect(self.discover_focus - self.discover_scroll);
+            r.glass_ring(rect.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
+        }
+        r.text(
+            "Tab source · G genre · Y year · O sort · L more · Enter open/search · Esc back",
+            MARGIN,
+            1028.0,
+            22.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.5),
+            None,
+        );
+        self.draw_top_bar_glass(r, dt);
+    }
+
+    fn draw_livetv_scene(&mut self, r: &mut Renderer) {
+        self.draw_backdrop(r);
+        self.draw_top_bar_scene(r, true);
+        r.text(self.t("Live TV"), MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+        let groups = self.tv_groups();
+        let group = groups.get(self.tv_group_idx).cloned().unwrap_or_default();
+        r.text(
+            &format!(
+                "{} · {} {} · ←/→ group · F favourite · Enter play",
+                group,
+                self.tv_channels.len(),
+                self.t("Channels")
+            ),
+            420.0,
+            140.0,
+            25.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.65),
+            None,
+        );
+        if self.tv_loading {
+            r.text(self.t("Loading…"), MARGIN, 280.0, 28.0, FontWeight::Medium, WHITE.alpha(0.75), None);
+        } else if self.tv_channels.is_empty() {
+            r.text_lh(
+                "No channels yet.\nAdd your own M3U playlist URL/file or Xtream login on the right. \
+                 Origin ships with no channel lists.",
+                MARGIN,
+                300.0,
+                28.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.75),
+                Some(1000.0),
+                1.4,
+            );
+        }
+        if let Some(err) = self.tv_error.clone() {
+            let shown = r.ellipsize(&err, 23.0, FontWeight::Medium, 1040.0);
+            r.text(&shown, MARGIN, 1028.0, 23.0, FontWeight::Medium, Color::rgb(248, 113, 113), None);
+        }
+    }
+
+    fn draw_livetv_glass(&mut self, r: &mut Renderer, dt: f32) {
+        let search = self.tv_search_field.clone();
+        self.draw_field(r, tv_field_rect(0), &search, self.t("Search channels…"), self.tv_form_focus == 0);
+        let visible = self.tv_visible();
+        let now_ms = crate::storage::now_epoch_ms();
+        for vis in 0..8 {
+            let i = self.tv_scroll + vis;
+            let Some(ch) = visible.get(i) else { break };
+            let rect = tv_row_rect(vis);
+            let focused = i == self.tv_focus && self.tv_form_focus == 0;
+            r.glass(rect, 18.0, Color::rgba(255, 255, 255, if focused { 46 } else { 22 }));
+            let fav = self.tv_config.favourites.contains(&ch.fav_key());
+            let name = format!("{}{}", if fav { "★ " } else { "" }, ch.name);
+            let name = r.ellipsize(&name, 27.0, FontWeight::SemiBold, 560.0);
+            r.text(&name, rect.x + 28.0, rect.y + 10.0, 27.0, FontWeight::SemiBold, WHITE, None);
+            let mut sub = ch.group.clone();
+            if let Some(tvg) = &ch.tvg_id {
+                let (now, next) = self.tv_epg.now_next(tvg, now_ms);
+                if let Some(p) = now {
+                    sub = format!("{}: {}", self.t("Now"), p.title);
+                    if let Some(n) = next {
+                        sub.push_str(&format!(" · {}: {}", self.t("Next"), n.title));
+                    }
+                }
+            }
+            let sub = r.ellipsize(&sub, 22.0, FontWeight::Regular, rect.w - 56.0);
+            r.text(&sub, rect.x + 28.0, rect.y + 44.0, 22.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+        }
+        // right panel: EPG for focused + add-source form
+        let panel = Rect::new(1150.0, 188.0, 722.0, 772.0);
+        r.glass(panel, 28.0, Color::rgba(16, 16, 22, 168));
+        r.text(self.t("Add source"), panel.x + 40.0, panel.y + 28.0, 32.0, FontWeight::Bold, WHITE, None);
+        let kind_label = ["M3U URL", "M3U file", "Xtream Codes"][self.tv_kind.min(2)];
+        r.text(
+            &format!("Type: {kind_label}  (K changes, Tab fields)"),
+            panel.x + 40.0,
+            panel.y + 72.0,
+            23.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.65),
+            None,
+        );
+        let fields = [
+            (1usize, self.tv_url_field.clone(), match self.tv_kind {
+                1 => "M3U file path…",
+                2 => "Xtream server (http://host:port)…",
+                _ => "M3U playlist URL…",
+            }),
+            (2, self.tv_user_field.clone(), "Xtream username"),
+            (3, self.tv_pass_field.clone(), "Xtream password"),
+            (4, self.tv_epg_field.clone(), "EPG XMLTV URL (optional)"),
+        ];
+        for (idx, field, placeholder) in fields {
+            self.draw_field(r, tv_field_rect(idx), &field, placeholder, self.tv_form_focus == idx);
+        }
+        let btn = tv_add_button_rect();
+        r.glass(btn, 32.0, Color::rgba(74, 222, 128, 215));
+        let label = self.t("Add source");
+        let w = r.text_width(label, 28.0, FontWeight::SemiBold);
+        r.text(label, btn.x + (btn.w - w) / 2.0, btn.y + 18.0, 28.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+        let mut y = btn.y + btn.h + 28.0;
+        for source in self.tv_config.sources.iter().take(4) {
+            let shown = r.ellipsize(&source.label(), 23.0, FontWeight::Regular, panel.w - 80.0);
+            r.text(&shown, panel.x + 40.0, y, 23.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+            y += 34.0;
+        }
+        r.text_lh(
+            "Credentials are stored encrypted on this PC (DPAPI) and never logged.",
+            panel.x + 40.0,
+            panel.y + panel.h - 64.0,
+            21.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.5),
+            Some(panel.w - 80.0),
+            1.3,
+        );
+        self.draw_top_bar_glass(r, dt);
+    }
+
+    fn draw_foryou_scene(&mut self, r: &mut Renderer) {
+        self.draw_backdrop(r);
+        self.draw_top_bar_scene(r, true);
+        r.text(self.t("For You"), MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+        let why = if self.foryou_genres.is_empty() {
+            "Recommendations from your library genres, via your own TMDB key.".to_string()
+        } else {
+            format!("Because you watch {}", self.foryou_genres.join(", "))
+        };
+        r.text(&why, 360.0, 140.0, 25.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        if self.foryou_loading {
+            r.text("Asking TMDB…", MARGIN, 320.0, 28.0, FontWeight::Medium, WHITE.alpha(0.75), None);
+        } else if let Some(err) = self.foryou_error.clone() {
+            r.text_lh(&err, MARGIN, 320.0, 27.0, FontWeight::Regular, WHITE.alpha(0.8), Some(1500.0), 1.4);
+        } else if self.foryou_metas.is_empty() {
+            r.text_lh(
+                if self.keys.tmdb_key.is_empty() {
+                    "No TMDB key yet. Get a free key at themoviedb.org/settings/api, \
+                     paste it below and press Save key. Origin ships without a key."
+                } else {
+                    "Press Refresh to load recommendations."
+                },
+                MARGIN,
+                320.0,
+                28.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.75),
+                Some(1500.0),
+                1.4,
+            );
+        }
+        let metas = self.foryou_metas.clone();
+        self.draw_grid_cards(r, &metas, self.foryou_scroll, self.foryou_focus);
+    }
+
+    fn draw_foryou_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.foryou_focus < self.foryou_metas.len()
+            && self.foryou_focus >= self.foryou_scroll
+            && self.foryou_focus < self.foryou_scroll + 8
+            && self.settings_focus == 0
+        {
+            let rect = grid_card_rect(self.foryou_focus - self.foryou_scroll);
+            r.glass_ring(rect.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
+        }
+        // TMDB row
+        let tmdb = self.tmdb_field.clone();
+        self.draw_field(r, foryou_field_rect(1), &tmdb, self.t("Your TMDB API key"), self.settings_focus == 1);
+        for (rect, label) in [
+            (foryou_save_rect(), self.t("Save key")),
+            (foryou_refresh_rect(), self.t("Refresh")),
+            (trakt_connect_rect(), self.t("Connect Trakt")),
+        ] {
+            r.glass(rect, 28.0, Color::rgba(74, 222, 128, 205));
+            let w = r.text_width(label, 25.0, FontWeight::SemiBold);
+            r.text(label, rect.x + (rect.w - w) / 2.0, rect.y + 15.0, 25.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+        }
+        // Trakt row
+        let tid = self.trakt_id_field.clone();
+        let tsec = self.trakt_secret_field.clone();
+        self.draw_field(r, foryou_field_rect(2), &tid, "Trakt client ID (your app)", self.settings_focus == 2);
+        self.draw_field(r, foryou_field_rect(3), &tsec, "Trakt client secret", self.settings_focus == 3);
+        let status = if !self.keys.trakt_access_token.is_empty() {
+            "Trakt connected — playback scrobbles.".to_string()
+        } else {
+            self.trakt_status.clone().unwrap_or_else(|| {
+                "Trakt: register your own free app, paste ID + secret, Connect.".into()
+            })
+        };
+        let shown = r.ellipsize(&status, 22.0, FontWeight::Regular, 900.0);
+        r.text(&shown, MARGIN, 1036.0, 22.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        self.draw_top_bar_glass(r, dt);
+    }
+
+    fn draw_watch_scene(&mut self, r: &mut Renderer) {
+        self.draw_backdrop(r);
+        self.draw_top_bar_scene(r, true);
+    }
+
+    fn draw_watch_glass(&mut self, r: &mut Renderer, dt: f32) {
+        let panel = Rect::new(460.0, 180.0, 1000.0, 720.0);
+        r.glass(panel, 36.0, Color::rgba(16, 16, 22, 168));
+        r.text(self.t("Watch Together"), panel.x + 64.0, panel.y + 48.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text_lh(
+            "Direct sync on your network (same Wi-Fi, LAN, Tailscale or VPN). \
+             The host shares a room code; play, pause and seek stay in sync. \
+             Internet rooms need a relay server that does not exist yet — \
+             Origin will not fake one.",
+            panel.x + 64.0,
+            panel.y + 112.0,
+            25.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.72),
+            Some(panel.w - 128.0),
+            1.35,
+        );
+        for (rect, label, primary) in [
+            (wt_host_rect(), self.t("Host a room"), true),
+            (wt_join_rect(), self.t("Join room"), false),
+            (wt_disconnect_rect(), self.t("Disconnect"), false),
+        ] {
+            r.glass(
+                rect,
+                32.0,
+                if primary {
+                    Color::rgba(74, 222, 128, 215)
+                } else {
+                    Color::rgba(255, 255, 255, 36)
+                },
+            );
+            let w = r.text_width(label, 28.0, FontWeight::SemiBold);
+            r.text(
+                label,
+                rect.x + (rect.w - w) / 2.0,
+                rect.y + 18.0,
+                28.0,
+                FontWeight::SemiBold,
+                if primary { Color::rgb(12, 20, 14) } else { WHITE },
+                None,
+            );
+        }
+        let field = self.wt_code_field.clone();
+        self.draw_field(
+            r,
+            Rect::new(panel.x + 64.0, panel.y + 404.0, panel.w - 128.0, 72.0),
+            &field,
+            "Room code, e.g. 192.168.1.5-54321-1234",
+            true,
+        );
+        if !self.wt_status.is_empty() {
+            r.text_lh(
+                &self.wt_status.clone(),
+                panel.x + 64.0,
+                panel.y + 512.0,
+                26.0,
+                FontWeight::Medium,
+                Color::rgb(74, 222, 128),
+                Some(panel.w - 128.0),
+                1.35,
+            );
+        }
+        r.text(
+            "H host · Enter join · X disconnect · Esc back · W in player",
+            panel.x + 64.0,
+            panel.y + panel.h - 56.0,
+            22.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.5),
+            None,
+        );
+        self.draw_top_bar_glass(r, dt);
+    }
+
+    fn draw_settings_scene(&mut self, r: &mut Renderer) {
+        self.draw_backdrop(r);
+        self.draw_top_bar_scene(r, true);
+        r.text(self.t("Settings"), MARGIN, 124.0, 44.0, FontWeight::Bold, WHITE, None);
+    }
+
+    fn draw_settings_glass(&mut self, r: &mut Renderer, dt: f32) {
+        let rows: [(String, String); 6] = [
+            (
+                self.t("Presentation").to_string(),
+                format!("{} · applies on next launch", self.settings.present_label()),
+            ),
+            (
+                self.t("Torrent cache cap").to_string(),
+                format!("{:.0} GB", self.settings.cache_cap_gb),
+            ),
+            (
+                self.t("Download folder").to_string(),
+                if self.settings.download_dir.is_empty() {
+                    crate::torrent::downloads_dir().display().to_string()
+                } else {
+                    self.settings.download_dir.clone()
+                },
+            ),
+            (
+                self.t("Language").to_string(),
+                if self.settings.language == "el" {
+                    "Ελληνικά".to_string()
+                } else {
+                    "English".to_string()
+                },
+            ),
+            (
+                self.t("Check for updates").to_string(),
+                format!(
+                    "{} · {}",
+                    if self.settings.check_updates { self.t("On") } else { self.t("Off") },
+                    self.update_status
+                        .clone()
+                        .unwrap_or_else(|| "notify only, never silent install".into())
+                ),
+            ),
+            (
+                self.t("Display / HDR").to_string(),
+                self.hdr_label.clone(),
+            ),
+        ];
+        for (i, (title, value)) in rows.iter().enumerate() {
+            let rect = settings_row_rect(i);
+            let focused = i == self.settings_focus || rect.contains(self.mouse.0, self.mouse.1);
+            r.glass(rect, 22.0, Color::rgba(255, 255, 255, if focused { 46 } else { 24 }));
+            r.text(title, rect.x + 36.0, rect.y + 16.0, 30.0, FontWeight::SemiBold, WHITE, None);
+            let shown = r.ellipsize(value, 23.0, FontWeight::Regular, rect.w - 72.0);
+            r.text(&shown, rect.x + 36.0, rect.y + 56.0, 23.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        }
+        // download-dir text field overlays its row's value area when focused
+        if self.settings_focus == 2 {
+            let field = self.download_dir_field.clone();
+            let row = settings_row_rect(2);
+            self.draw_field(
+                r,
+                Rect::new(row.x + 420.0, row.y + 14.0, row.w - 456.0, 68.0),
+                &field,
+                "Folder path (empty = Downloads/OriginRust), Enter saves",
+                true,
+            );
+        }
+        let gamepad = if self.gamepad_status.is_empty() {
+            format!("{}: A select · B back · LB/RB tabs · Start account", self.t("Gamepad"))
+        } else {
+            self.gamepad_status.clone()
+        };
+        r.text(&gamepad, 360.0, 912.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+        r.text(
+            &format!(
+                "Origin {} · {}: I in player · F11 fullscreen",
+                env!("CARGO_PKG_VERSION"),
+                self.t("Picture in picture")
+            ),
+            360.0,
+            952.0,
+            23.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.6),
+            None,
+        );
+        self.draw_top_bar_glass(r, dt);
+    }
 
     fn draw_backdrop(&mut self, r: &mut Renderer) {
         r.gradient_v(
@@ -3618,10 +5496,12 @@ impl App {
             None,
         );
         let rows = [
-            ("Addons", "Install, remove and sync your addons"),
-            ("My List", "Titles you saved, synced with Stremio"),
-            ("Downloads", "Torrent and direct downloads on this PC"),
-            ("Sign out", "Remove the session from this PC"),
+            (self.t("Addons"), self.t("Install, remove and sync your addons")),
+            (self.t("My List"), self.t("Titles you saved, synced with Stremio")),
+            (self.t("Downloads"), self.t("Torrent and direct downloads on this PC")),
+            (self.t("Watch Together"), self.t("Watch in sync with someone on your network")),
+            (self.t("Settings"), self.t("Display, cache, downloads, language")),
+            (self.t("Sign out"), self.t("Remove the session from this PC")),
         ];
         for (i, (title, sub)) in rows.iter().enumerate() {
             let rect = account_row_rect(i);
@@ -3631,18 +5511,18 @@ impl App {
                 22.0,
                 Color::rgba(255, 255, 255, if focused { 48 } else { 24 }),
             );
-            r.text(title, rect.x + 36.0, rect.y + 20.0, 32.0, FontWeight::SemiBold, WHITE, None);
+            r.text(title, rect.x + 36.0, rect.y + 8.0, 30.0, FontWeight::SemiBold, WHITE, None);
             r.text(
                 sub,
                 rect.x + 36.0,
-                rect.y + 64.0,
-                24.0,
+                rect.y + 44.0,
+                22.0,
                 FontWeight::Regular,
                 WHITE.alpha(0.6),
                 None,
             );
-            r.line(rect.x + rect.w - 52.0, rect.y + 42.0, rect.x + rect.w - 36.0, rect.y + 58.0, 3.5, WHITE.alpha(0.7));
-            r.line(rect.x + rect.w - 36.0, rect.y + 58.0, rect.x + rect.w - 52.0, rect.y + 74.0, 3.5, WHITE.alpha(0.7));
+            r.line(rect.x + rect.w - 52.0, rect.y + 26.0, rect.x + rect.w - 36.0, rect.y + 40.0, 3.5, WHITE.alpha(0.7));
+            r.line(rect.x + rect.w - 36.0, rect.y + 40.0, rect.x + rect.w - 52.0, rect.y + 54.0, 3.5, WHITE.alpha(0.7));
         }
         // Honest profiles note (server profile API unknown; see docs).
         r.text_lh(
@@ -3668,12 +5548,26 @@ impl App {
             Color::rgb(13, 13, 15),
         );
         self.draw_top_bar_scene(r, false);
-        r.text("My List", MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(self.t("My List"), MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        let collection = ["All", "Movies", "Shows", "Watched"][self.mylist_filter.min(3)];
+        let total = self.library.my_list().len();
+        let movies = self.library.my_list().iter().filter(|i| i.type_() == "movie").count();
+        let shows = self.library.my_list().iter().filter(|i| i.type_() == "series").count();
+        r.text(
+            &format!(
+                "Collection: {collection} · {total} titles ({movies} movies · {shows} shows) · C changes collection"
+            ),
+            420.0,
+            148.0,
+            24.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.62),
+            None,
+        );
         let items: Vec<(Meta, f32)> = self
-            .library
-            .my_list()
-            .iter()
-            .map(|i| (i.to_meta(), i.progress_frac()))
+            .mylist_filtered()
+            .into_iter()
+            .map(|(m, p, _)| (m, p))
             .collect();
         if items.is_empty() {
             r.text_lh(
@@ -3737,7 +5631,7 @@ impl App {
             let w = r.text_width("Sign in", 30.0, FontWeight::SemiBold);
             r.text("Sign in", rect.x + (rect.w - w) / 2.0, rect.y + 22.0, 30.0, FontWeight::SemiBold, Color::rgb(16, 16, 18), None);
         }
-        if self.mylist_focus < self.library.my_list().len() {
+        if self.mylist_focus < self.mylist_filtered().len() {
             let rect = search_card_rect(self.mylist_focus);
             r.glass_ring(rect.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
         }
@@ -4406,7 +6300,9 @@ impl App {
                     .to_string();
                 let w = r.text_width(&initial, 30.0, FontWeight::Bold);
                 r.text(&initial, 92.0 - w / 2.0, 42.0, 30.0, FontWeight::Bold, WHITE, None);
-                r.text("Account", 134.0, 44.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+                if self.cached_tab_rects.first().map(|r| r.x > 330.0).unwrap_or(true) {
+                    r.text(self.t("Account"), 134.0, 44.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+                }
             }
             None => {
                 r.circle(92.0, 58.0, 16.0, WHITE);
@@ -4415,7 +6311,9 @@ impl App {
                 r.circle(86.0, 56.0, 2.6, Color::rgb(30, 27, 24));
                 r.circle(98.0, 56.0, 2.6, Color::rgb(30, 27, 24));
                 r.line(86.0, 65.0, 98.0, 65.0, 2.4, Color::rgb(30, 27, 24));
-                r.text("Sign in", 134.0, 44.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+                if self.cached_tab_rects.first().map(|r| r.x > 330.0).unwrap_or(true) {
+                    r.text(self.t("Sign in"), 134.0, 44.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+                }
             }
         }
     }
@@ -4450,12 +6348,13 @@ impl App {
             if i != self.selected_tab && rect.contains(self.mouse.0, self.mouse.1) {
                 r.glass(*rect, 30.0, Color::rgba(255, 255, 255, 20));
             }
-            let w = r.text_width(tab, 31.0, FontWeight::Medium);
+            let label = self.t(tab);
+            let w = r.text_width(label, 27.0, FontWeight::Medium);
             r.text(
-                tab,
+                label,
                 rect.x + (rect.w - w) / 2.0,
-                rect.y + 13.0,
-                31.0,
+                rect.y + 15.0,
+                27.0,
                 FontWeight::Medium,
                 WHITE.alpha(if i == self.selected_tab { 1.0 } else { 0.94 }),
                 None,
@@ -4487,8 +6386,8 @@ impl App {
         // billboard pills are glass, floating over the artwork
         if self.billboard.is_some() && self.scroll_y.value < 700.0 {
             let (play, more) = self.pill_rects();
-            self.draw_pill(r, play, true, "Play", self.play_scale.value);
-            self.draw_pill(r, more, false, "More info", self.more_scale.value);
+            self.draw_pill(r, play, true, self.t("Play"), self.play_scale.value);
+            self.draw_pill(r, more, false, self.t("More info"), self.more_scale.value);
         }
         // focused/hovered card gets a liquid-glass frame
         let framed = if self.focus_visible {
@@ -5314,6 +7213,15 @@ impl App {
             r.text(&label, rect.x + (rect.w - w) / 2.0, rect.y + 16.0, 25.0, FontWeight::SemiBold, WHITE, None);
         }
         for (rect, label) in [
+            (pip_button_rect(), if self.pip_on { "PiP on".to_string() } else { "PiP".to_string() }),
+            (
+                watch_button_rect(),
+                if self.wt_session.is_some() {
+                    "Together ●".to_string()
+                } else {
+                    "Together".to_string()
+                },
+            ),
             (downloads_button_rect(), "Downloads".to_string()),
             (
                 cast_button_rect(),
@@ -5336,7 +7244,7 @@ impl App {
         );
         r.text(&readout, 420.0, cy - 15.0, 24.0, FontWeight::Regular, WHITE.alpha(0.65), None);
         self.draw_torrent_card(r);
-        let hint = "Space · ←/→ seek · ↑/↓ vol · [ ] speed · V aspect · P shot · T torrent · G cast · Esc";
+        let hint = "Space · ←/→ · ↑/↓ vol · [ ] speed · V aspect · W together · I PiP · G cast · Esc";
         let hw = r.text_width(hint, 24.0, FontWeight::Regular);
         r.text(
             hint,
@@ -5381,6 +7289,71 @@ pub enum Key {
     Paste(String),
 }
 
+
+fn grid_card_rect(vis: usize) -> Rect {
+    let col = (vis % 4) as f32;
+    let row = (vis / 4) as f32;
+    Rect::new(MARGIN + col * (CARD_W + CARD_GAP), 300.0 + row * 300.0, CARD_W, 200.0)
+}
+fn chip_rect(i: usize) -> Rect {
+    // source | genre | year | sort | load more
+    let widths = [560.0, 300.0, 220.0, 300.0, 220.0];
+    let mut x = MARGIN;
+    for w in widths.iter().take(i) {
+        x += w + 18.0;
+    }
+    Rect::new(x, 196.0, widths[i.min(4)], 56.0)
+}
+fn tv_field_rect(i: usize) -> Rect {
+    match i {
+        0 => Rect::new(MARGIN, 188.0, 1050.0, 56.0),
+        1 => Rect::new(1190.0, 300.0, 642.0, 60.0),
+        2 => Rect::new(1190.0, 376.0, 642.0, 60.0),
+        3 => Rect::new(1190.0, 452.0, 642.0, 60.0),
+        _ => Rect::new(1190.0, 528.0, 642.0, 60.0),
+    }
+}
+fn tv_row_rect(vis: usize) -> Rect {
+    Rect::new(MARGIN, 264.0 + vis as f32 * 80.0, 1050.0, 72.0)
+}
+fn tv_add_button_rect() -> Rect {
+    Rect::new(1190.0, 604.0, 642.0, 64.0)
+}
+fn foryou_field_rect(i: usize) -> Rect {
+    match i {
+        1 => Rect::new(MARGIN, 892.0, 760.0, 58.0),
+        2 => Rect::new(MARGIN, 962.0, 560.0, 58.0),
+        _ => Rect::new(628.0, 962.0, 560.0, 58.0),
+    }
+}
+fn foryou_save_rect() -> Rect {
+    Rect::new(828.0, 892.0, 240.0, 58.0)
+}
+fn foryou_refresh_rect() -> Rect {
+    Rect::new(1088.0, 892.0, 240.0, 58.0)
+}
+fn trakt_connect_rect() -> Rect {
+    Rect::new(1208.0, 962.0, 300.0, 58.0)
+}
+fn wt_host_rect() -> Rect {
+    Rect::new(524.0, 492.0, 420.0, 68.0)
+}
+fn wt_join_rect() -> Rect {
+    Rect::new(976.0, 492.0, 420.0, 68.0)
+}
+fn wt_disconnect_rect() -> Rect {
+    Rect::new(976.0, 788.0, 420.0, 60.0)
+}
+fn settings_row_rect(i: usize) -> Rect {
+    Rect::new(360.0, 196.0 + i as f32 * 112.0, 1200.0, 96.0)
+}
+fn watch_button_rect() -> Rect {
+    Rect::new(610.0, 836.0, 160.0, 60.0)
+}
+fn pip_button_rect() -> Rect {
+    Rect::new(430.0, 836.0, 160.0, 60.0)
+}
+
 fn search_card_rect(i: usize) -> Rect {
     let col = (i % 4) as f32;
     let row = (i / 4) as f32;
@@ -5415,7 +7388,7 @@ fn signin_button_rect() -> Rect {
 }
 
 fn account_row_rect(i: usize) -> Rect {
-    Rect::new(524.0, 372.0 + i as f32 * 116.0, 872.0, 104.0)
+    Rect::new(524.0, 332.0 + i as f32 * 86.0, 872.0, 76.0)
 }
 
 fn addon_row_rect(vis: usize) -> Rect {

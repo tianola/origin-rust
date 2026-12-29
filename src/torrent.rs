@@ -272,6 +272,11 @@ pub fn plan_eviction(entries: &[CacheEntry], cap: u64) -> Vec<PathBuf> {
 }
 
 pub fn cache_cap_bytes() -> u64 {
+    // Settings screen value (Phase 4); env override still wins below.
+    let settings_gb = crate::settings::Settings::load().cache_cap_gb;
+    if std::env::var_os("ORIGIN_TORRENT_CACHE_GB").is_none() && settings_gb > 0.0 {
+        return (settings_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    }
     std::env::var("ORIGIN_TORRENT_CACHE_GB")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -307,6 +312,12 @@ pub fn torrent_cache_dir() -> PathBuf {
 /// User downloads folder: `ORIGIN_DOWNLOAD_DIR`, else
 /// `~/Downloads/OriginRust` (`%USERPROFILE%\Downloads\OriginRust`).
 pub fn downloads_dir() -> PathBuf {
+    let settings_dir = crate::settings::Settings::load().download_dir;
+    if !settings_dir.trim().is_empty() && std::env::var_os("ORIGIN_DOWNLOAD_DIR").is_none() {
+        let dir = PathBuf::from(settings_dir.trim());
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     if let Some(p) = std::env::var_os("ORIGIN_DOWNLOAD_DIR") {
         let dir = PathBuf::from(p);
         let _ = std::fs::create_dir_all(&dir);

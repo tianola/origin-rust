@@ -202,6 +202,7 @@ impl LibraryItem {
                 "type": if meta.type_.is_empty() { "movie" } else { &meta.type_ },
                 "poster": meta.poster.clone().unwrap_or_default(),
                 "posterShape": "poster",
+                "genres": meta.genres(),
                 "removed": false,
                 "temp": false,
                 "_ctime": now,
@@ -246,6 +247,14 @@ impl Library {
                 obj.insert("name".into(), Value::String(meta.name.clone()));
                 if let Some(p) = &meta.poster {
                     obj.insert("poster".into(), Value::String(p.clone()));
+                }
+                if !meta.genres().is_empty() {
+                    obj.insert(
+                        "genres".into(),
+                        Value::Array(
+                            meta.genres().iter().map(|g| Value::String(g.clone())).collect(),
+                        ),
+                    );
                 }
             }
             item.set_in_my_list(now_in);

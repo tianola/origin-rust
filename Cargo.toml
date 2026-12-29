@@ -1,6 +1,6 @@
 [package]
 name = "origin-rust"
-version = "0.4.0"
+version = "0.6.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Origin reimplemented in Rust (unofficial Stremio Origin / betterstremio Origin proof)"
@@ -28,6 +28,7 @@ winit = "0.30.13"
 librqbit = { version = "9.1.0", default-features = false }
 librqbit-core = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
 librqbit-sha1-wrapper = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "fs", "net", "sync"] }
 
 [profile.release]

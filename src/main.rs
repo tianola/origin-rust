@@ -14,17 +14,26 @@ mod addons;
 mod app;
 mod cast;
 mod clipboard;
+mod discover;
+mod display;
+mod gamepad;
+mod i18n;
+mod livetv;
 mod downloads;
 mod input;
 mod library;
 mod net;
 mod player;
 mod ranking;
+mod recommendations;
 mod session;
+mod settings;
 mod storage;
 mod text;
 mod torrent;
 mod ui;
+mod update;
+mod watchtogether;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
@@ -46,7 +55,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Window
 use winit::keyboard::ModifiersState;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
-use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId, WindowLevel};
 
 use app::{App, Key, Screen};
 use ui::Renderer;
@@ -224,6 +233,16 @@ enum PresentMode {
 }
 
 fn present_mode() -> PresentMode {
+    // Phase 4 settings screen value; env override still wins.
+    if std::env::var_os("ORIGIN_PRESENT").is_none() {
+        match settings::Settings::load().present_mode.as_str() {
+            "angle" => return PresentMode::Angle,
+            "swap" => return PresentMode::Swap,
+            "gdi" => return PresentMode::Gdi,
+            "pbo" => return PresentMode::Pbo,
+            _ => {}
+        }
+    }
     if let Ok(v) = std::env::var("ORIGIN_PRESENT") {
         return match v.to_ascii_lowercase().as_str() {
             "angle" | "egl" => PresentMode::Angle,
@@ -418,6 +437,8 @@ struct Args {
     selftest_torrent: Option<String>,
     selftest_seconds: u64,
     selftest_dlna: bool,
+    selftest_watch: bool,
+    selftest_livetv: Option<String>,
     width: u32,
     height: u32,
 }
@@ -432,6 +453,11 @@ fn parse_screen(name: &str) -> Screen {
         "mylist" => Screen::MyList,
         "addons" => Screen::Addons,
         "downloads" => Screen::Downloads,
+        "anime" | "catalogue" | "discover" => Screen::Discover,
+        "livetv" | "live" => Screen::LiveTv,
+        "foryou" => Screen::ForYou,
+        "watch" | "together" => Screen::WatchTogether,
+        "settings" => Screen::Settings,
         _ => Screen::Home,
     }
 }
@@ -449,6 +475,8 @@ fn parse_args() -> Args {
         selftest_torrent: None,
         selftest_seconds: 120,
         selftest_dlna: false,
+        selftest_watch: false,
+        selftest_livetv: None,
         width: 1600,
         height: 900,
     };
@@ -510,9 +538,17 @@ fn parse_args() -> Args {
                 args.selftest_dlna = true;
                 args.console = true;
             }
+            "--selftest-watchtogether" => {
+                args.selftest_watch = true;
+                args.console = true;
+            }
+            "--selftest-livetv" => {
+                args.selftest_livetv = it.next();
+                args.console = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|downloads|picker|buffering] [--start signin|home|downloads] [--size WxH] [--bench secs] [--selftest-torrent <magnet>] [--selftest-dlna]"
+                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|downloads|picker|buffering|anime|catalogue|livetv|foryou|watch|settings] [--start signin|home|downloads] [--size WxH] [--bench secs] [--selftest-torrent <magnet>] [--selftest-dlna] [--selftest-watchtogether] [--selftest-livetv <m3u-url-or-file>]"
                 );
                 std::process::exit(0);
             }
@@ -552,6 +588,9 @@ struct Runner {
     frames_drawn: u64,
     present_buf: Vec<u8>,
     present_scratch: Vec<u8>,
+    gamepad: gamepad::Gamepad,
+    gamepad_clock: Instant,
+    pip_applied: bool,
     present: PresentMode,
     #[cfg(windows)]
     pbo: PboPresenter,
@@ -842,12 +881,14 @@ impl Runner {
                     | Screen::Account
                     | Screen::Addons
                     | Screen::MyList
-                    | Screen::Downloads => {
+                    | Screen::Downloads
+                    | Screen::Discover
+                    | Screen::LiveTv
+                    | Screen::ForYou
+                    | Screen::WatchTogether
+                    | Screen::Settings => {
                         let app = self.app.as_mut().unwrap();
-                        app.screen = self.args.screen;
-                        if self.args.screen == Screen::MyList {
-                            app.select_tab_for_screenshot();
-                        }
+                        app.prepare_screenshot_screen(self.args.screen);
                         self.shot_stage = 2;
                         return false;
                     }
@@ -889,7 +930,12 @@ impl Runner {
                     | Screen::Account
                     | Screen::MyList
                     | Screen::Addons
-                    | Screen::Downloads => {
+                    | Screen::Downloads
+                    | Screen::Discover
+                    | Screen::LiveTv
+                    | Screen::ForYou
+                    | Screen::WatchTogether
+                    | Screen::Settings => {
                         self.shot_stage = 2;
                     }
                 }
@@ -943,7 +989,14 @@ impl Runner {
                         Screen::Player => 0,
                         Screen::Search => 12,
                         Screen::MyList => 4,
-                        Screen::SignIn | Screen::Account | Screen::Addons | Screen::Downloads => 0,
+                        Screen::SignIn
+                        | Screen::Account
+                        | Screen::Addons
+                        | Screen::Downloads
+                        | Screen::LiveTv
+                        | Screen::WatchTogether
+                        | Screen::Settings => 0,
+                        Screen::Discover | Screen::ForYou => 4,
                     }
                 };
                 if app.images_ready >= need || elapsed > Duration::from_secs(25) {
@@ -1353,6 +1406,44 @@ impl ApplicationHandler for Runner {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // Phase 4: gamepad polling (20 Hz) -> same Key events.
+        if self.gamepad_clock.elapsed() >= Duration::from_millis(50) {
+            self.gamepad_clock = Instant::now();
+            let actions = self.gamepad.poll();
+            if let Some(app) = &mut self.app {
+                app.set_gamepad_status(self.gamepad.status());
+                for action in actions {
+                    match action {
+                        gamepad::PadAction::Key(key) => app.on_key(key),
+                        gamepad::PadAction::TabPrev => app.cycle_tab(-1),
+                        gamepad::PadAction::TabNext => app.cycle_tab(1),
+                        gamepad::PadAction::Account => app.open_account(),
+                    }
+                }
+            }
+        }
+        // Phase 4: PiP — same window, always-on-top + small, restore
+        // returns to maximized. Applied on state change only.
+        let pip_wanted = self.app.as_ref().map(|a| a.pip_on).unwrap_or(false);
+        if pip_wanted != self.pip_applied {
+            self.pip_applied = pip_wanted;
+            if let Some(gl) = &self.gl {
+                gl.window.set_window_level(if pip_wanted {
+                    WindowLevel::AlwaysOnTop
+                } else {
+                    WindowLevel::Normal
+                });
+                if pip_wanted {
+                    gl.window.set_maximized(false);
+                    let _ = gl
+                        .window
+                        .request_inner_size(PhysicalSize::new(640u32, 360u32));
+                } else {
+                    gl.window.set_maximized(true);
+                }
+                log_line(&format!("pip={pip_wanted}"));
+            }
+        }
         if let Some(gl) = &self.gl {
             gl.window.request_redraw();
         }
@@ -1501,6 +1592,72 @@ fn selftest_dlna() -> i32 {
     0
 }
 
+/// Live TV verification against a user-supplied public M3U (URL or
+/// file): parse channels, fetch its EPG hint, report counts + first
+/// channels. Never prints stream URLs (they can carry tokens).
+fn selftest_livetv(source: &str) -> i32 {
+    let client = net::client();
+    let text = if source.starts_with("http://") || source.starts_with("https://") {
+        match client
+            .get(source)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.text())
+        {
+            Ok(t) => t,
+            Err(e) => {
+                println!("SELFTEST LIVETV FAIL fetch: {}", net::friendly_error(&e));
+                return 2;
+            }
+        }
+    } else {
+        match std::fs::read_to_string(source) {
+            Ok(t) => t,
+            Err(e) => {
+                println!("SELFTEST LIVETV FAIL read: {e}");
+                return 2;
+            }
+        }
+    };
+    let playlist = livetv::parse_m3u(&text);
+    println!(
+        "SELFTEST LIVETV channels={} groups={} epg_hint={}",
+        playlist.channels.len(),
+        livetv::groups(&playlist.channels).len(),
+        playlist.epg_url.is_some()
+    );
+    for ch in playlist.channels.iter().take(5) {
+        println!("SELFTEST LIVETV channel {:?} group={:?}", ch.name, ch.group);
+    }
+    if let Some(epg_url) = &playlist.epg_url {
+        match client
+            .get(epg_url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.bytes())
+        {
+            Ok(bytes) => {
+                let plain = livetv::maybe_gunzip(&bytes);
+                let epg = livetv::parse_xmltv(&String::from_utf8_lossy(&plain));
+                println!("SELFTEST LIVETV epg_programmes={}", epg.programmes.len());
+            }
+            Err(e) => println!(
+                "SELFTEST LIVETV epg fetch failed: {}",
+                net::friendly_error(&e)
+            ),
+        }
+    }
+    if playlist.channels.is_empty() {
+        println!("SELFTEST LIVETV FAIL no channels parsed");
+        2
+    } else {
+        println!("SELFTEST LIVETV PASS");
+        0
+    }
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_line(&format!("PANIC: {info}"));
@@ -1525,6 +1682,21 @@ fn main() {
     }
     if args.selftest_dlna {
         std::process::exit(selftest_dlna());
+    }
+    if args.selftest_watch {
+        match watchtogether::selftest() {
+            Ok(report) => {
+                println!("SELFTEST WATCH-TOGETHER PASS {report}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                println!("SELFTEST WATCH-TOGETHER FAIL {e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(source) = &args.selftest_livetv {
+        std::process::exit(selftest_livetv(source));
     }
     log_line(&format!(
         "start version={} present={:?} args={args:?}",
@@ -1557,6 +1729,9 @@ fn main() {
         frames_drawn: 0,
         present_buf: Vec::new(),
         present_scratch: Vec::new(),
+        gamepad: gamepad::Gamepad::new(),
+        gamepad_clock: Instant::now(),
+        pip_applied: false,
         present: present_mode(),
         #[cfg(windows)]
         pbo: PboPresenter::default(),

@@ -20,7 +20,7 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — 0.4.0, honestly
+## Status — 0.6.0, honestly (Phase 3 content + Phase 4 polish)
 
 What works today (verified, see "Verification" below):
 
@@ -100,6 +100,52 @@ What works today (verified, see "Verification" below):
   time, torrent buffered-range tint, volume (↑/↓), speed (`[` `]`),
   aspect (`V`), screenshot (`P`, to Downloads/OriginRust/screenshots),
   `A`/`S` audio/subtitle cycling with glass toasts.
+- **Anime + Catalogue** (Phase 3): real grids. Anime = Cinemeta
+  Animation genre (shows + movies) plus any installed addon catalog
+  that declares itself anime; Catalogue = Cinemeta Popular / Top
+  Rated / by-Year plus every installed addon catalog. Filters:
+  source (Tab), genre (G), year (Y), sort (O: popular/rating/year/
+  name), search within the catalogue, load-more pagination (L or
+  scroll). My List gained collections (C: All/Movies/Shows/Watched
+  with counts).
+- **Live TV** (Phase 3): add your own M3U playlist URL or file, or
+  an Xtream Codes login (server/username/password fields, DPAPI
+  stored, never logged). Channel list with groups (←/→), search,
+  favourites (F, ★ first), XMLTV EPG now/next (gzip guides
+  supported, x-tvg-url honoured, Xtream xmltv.php automatic), HLS
+  playback in mpv. Ships with **no channel lists** — bring your own
+  legal source.
+- **Watch Together** (Phase 3): host a room, share the code
+  (IP-port-PIN), guest joins; play/pause/seek sync directly over
+  TCP with drift correction. Works on the same network, Tailscale
+  or VPN. Internet rooms need a relay server that does not exist
+  yet — the screen says so instead of faking a cloud room.
+  `W` in the player opens it.
+- **For You** (Phase 3): paste **your own** TMDB API key (free at
+  themoviedb.org; DPAPI stored, masked). Recommendations come from
+  the genres in your library/history via TMDB discover; clicking a
+  title resolves its IMDb id so detail + your stream addons work.
+  No key = honest prompt, no bundled key.
+- **Trakt** (Phase 3): register your own free Trakt app, paste its
+  client ID + secret, Connect runs the OAuth device flow
+  (trakt.tv/activate code). Playback then scrobbles
+  start/pause/stop. No extracted client secret is bundled, ever.
+- **Settings** (Phase 4, account menu): presentation mode
+  (Auto/PBO/GDI/ANGLE/Swap, applies next launch), torrent cache
+  cap, download folder, language (English/Ελληνικά — tabs, account,
+  settings and all Phase 3/4 screens translated), update check
+  (GitHub releases, notify only, never silent install), display/HDR
+  detection report (Windows advanced-color state; HDR output also
+  depends on the stream + mpv + Windows HDR toggle).
+- **Gamepad** (Phase 4): XInput controller navigation — dpad/stick
+  arrows, A select, B back, X search, Y play/pause, LB/RB cycle
+  tabs, Start account. **PiP**: `I` or the PiP button shrinks the
+  window always-on-top; again restores maximized.
+- **Installer**: NSIS script in `installer/origin-rust.nsi`
+  (per-user, no admin). makensis was not available in the build VM,
+  so the setup .exe is not built yet; the portable zip is the
+  release artifact. Unsigned (SmartScreen warning) until a signing
+  certificate exists.
 - **Offline honesty**: no connection shows a "No connection" billboard
   with a glass Retry button; addon timeouts say so; missing libmpv
   shows an explanatory card; panics land in `origin-rust.log`.
@@ -142,13 +188,15 @@ What does **not** work yet (roadmap, in order):
    (main profile only for now); device-local profiles are planned
    only once they cannot mislead sync. QR/link sign-in, register,
    Facebook sign-in, ratings, skip-intro (no segment data source).
-3. Discover/Catalogue browsing, Anime tab content, Live TV,
-   Watch Together, For You/Trakt (tabs render; Shows/Movies scroll
-   to their rows, My List is real, the rest say so honestly).
-4. Settings, i18n (text shaping already handles Greek and Arabic RTL
-   via cosmic-text + bundled fonts), gamepad/remote, PiP.
-5. Packaging: installer, icon/version metadata, code signing,
-   HDR output (tone-mapped SDR via mpv is the realistic first step).
+3. Watch Together internet relay (LAN/VPN direct sync works; a
+   hosted relay needs a server + spend decision). Trakt/TMDB need
+   the user's own free keys (by design, nothing bundled).
+4. i18n beyond English/Greek (framework is in; Arabic RTL shaping
+   already works via cosmic-text + bundled fonts).
+5. Packaging: NSIS setup .exe build (script ready, makensis absent
+   in the build VM), icon/version metadata, code signing, HDR
+   output passthrough (detection/report works; output depends on
+   mpv VO + Windows HDR).
 
 ## Architecture
 
@@ -244,10 +292,26 @@ yet. `ORIGIN_PRESENT=pbo|gdi|swap` also work; the chosen mode is
 logged to `origin-rust.log`. The exe is unsigned, so SmartScreen will warn on
 first run (More info -> Run anyway; verify the SHA-256). Nothing is
 installed — it is a portable folder. Release zip:
-`origin-rust_0.4.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
+`origin-rust_0.6.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
 DLLs, fonts, licences, README) with a `.sha256` sidecar.
 
 ## Verification
+
+29/12/2026 (0.6.0, Phase 3 content + Phase 4 polish, one run):
+`cargo test --release` 63/63 (+ discover sources/filters, M3U/Xtream/
+XMLTV/gzip-EPG, Watch Together two-endpoint sync + wrong-PIN refusal,
+TMDB parse + invalid-key shape, Trakt device flow, settings, i18n,
+gamepad mapping, HDR flags, update semver). Live checks: Cinemeta
+Animation genre catalog returns real anime; TMDB invalid key returns
+its real 401 message; `--selftest-watchtogether` PASS (hello, state
+42.0 s, guest pause, wrong PIN refused); `--selftest-livetv` on the
+public iptv-org Greek playlist parsed 76 channels / 14 groups, and a
+local fixture verified gzip XMLTV EPG (2 programmes, now/next).
+Fixture screenshots inspected:
+`screenshots/verify-{anime,livetv,foryou,watch,settings,settings-el,account}-0.6.0.png`
+(fixes from inspection: Live TV form overlap, Greek tab overflow,
+Watch disconnect/hint overlap, fixture artwork id). Windows PE32+
+x64 cross-build; PC deploy/bench evidence in PROGRESS.md.
 
 29/12/2026 (0.4.0, Phase 2 playback): `cargo test --release` 41/41
 (+ magnet parse, file selection, cache-cap eviction, range parsing,

@@ -104,6 +104,41 @@ pub enum NetEvent {
         id: String,
         result: Result<addon::Meta, String>,
     },
+    /// Phase 3: Anime/Catalogue page.
+    Discover {
+        gen: u64,
+        append: bool,
+        result: Result<Vec<addon::Meta>, String>,
+    },
+    /// Phase 3: Live TV channels + EPG loaded.
+    LiveTv {
+        gen: u64,
+        result: Result<(Vec<crate::livetv::Channel>, crate::livetv::Epg, String), String>,
+    },
+    /// Phase 3: For You recommendations (user's TMDB key).
+    ForYou {
+        gen: u64,
+        result: Result<Vec<addon::Meta>, String>,
+    },
+    /// Phase 3: TMDB id resolved to IMDb id for detail/picker.
+    TmdbResolved {
+        meta: addon::Meta,
+        imdb_id: Option<String>,
+    },
+    /// Phase 3: Trakt device code issued (user approves in browser).
+    TraktCode {
+        gen: u64,
+        result: Result<crate::recommendations::TraktDeviceCode, String>,
+    },
+    /// Phase 3: Trakt device poll outcome.
+    TraktPoll {
+        gen: u64,
+        outcome: crate::recommendations::TraktPoll,
+    },
+    /// Phase 4: GitHub release check (notify only).
+    UpdateCheck {
+        result: Result<crate::update::UpdateInfo, String>,
+    },
 }
 
 impl std::fmt::Debug for NetEvent {
@@ -128,6 +163,13 @@ impl std::fmt::Debug for NetEvent {
             NetEvent::CastDevices { .. } => "CastDevices",
             NetEvent::CastResult { .. } => "CastResult",
             NetEvent::PreviewMeta { .. } => "PreviewMeta",
+            NetEvent::Discover { .. } => "Discover",
+            NetEvent::LiveTv { .. } => "LiveTv",
+            NetEvent::ForYou { .. } => "ForYou",
+            NetEvent::TmdbResolved { .. } => "TmdbResolved",
+            NetEvent::TraktCode { .. } => "TraktCode",
+            NetEvent::TraktPoll { .. } => "TraktPoll",
+            NetEvent::UpdateCheck { .. } => "UpdateCheck",
         };
         write!(f, "NetEvent::{name}")
     }
@@ -610,5 +652,337 @@ pub fn logout(client: reqwest::blocking::Client, auth_key: String) {
     std::thread::spawn(move || {
         let transport = ReqwestTransport { client };
         let _ = account::logout(&transport, &auth_key);
+    });
+}
+
+// ---- Phase 3/4 workers ---------------------------------------------------
+// Error strings never embed request URLs: Live TV / TMDB / Trakt URLs
+// can carry the user's credentials.
+
+/// One Discover page (Anime/Catalogue) from a catalog source + extra.
+pub fn fetch_discover(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    append: bool,
+    base: String,
+    type_: String,
+    catalog_id: String,
+    extra: String,
+) {
+    std::thread::spawn(move || {
+        let url = addon::catalog_url(
+            &base,
+            &type_,
+            &catalog_id,
+            if extra.is_empty() { None } else { Some(extra.as_str()) },
+        );
+        let result = get_text_timeout(&client, &url, Duration::from_secs(15))
+            .and_then(|t| {
+                addon::CatalogResponse::parse(&t)
+                    .map(|r| r.metas)
+                    .map_err(|_| "that catalog answered something unreadable".to_string())
+            });
+        let _ = tx.send(NetEvent::Discover { gen, append, result });
+    });
+}
+
+fn get_bytes(client: &reqwest::blocking::Client, url: &str, secs: u64) -> Result<Vec<u8>, String> {
+    client
+        .get(url)
+        .timeout(Duration::from_secs(secs))
+        .send()
+        .map_err(|e| friendly(&e))?
+        .error_for_status()
+        .map_err(|e| friendly(&e))?
+        .bytes()
+        .map(|b| b.to_vec())
+        .map_err(|e| friendly(&e))
+}
+
+/// Load all configured Live TV sources (M3U URL/file, Xtream) + EPG.
+/// One bad source is reported in the note, the rest still load.
+pub fn fetch_livetv(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    config: crate::livetv::TvConfig,
+) {
+    std::thread::spawn(move || {
+        use crate::livetv;
+        let result = (|| -> Result<(Vec<livetv::Channel>, livetv::Epg, String), String> {
+            let mut channels: Vec<livetv::Channel> = Vec::new();
+            let mut epg = livetv::Epg::default();
+            let mut notes: Vec<String> = Vec::new();
+            for source in &config.sources {
+                match source.kind.as_str() {
+                    "m3u-file" => match std::fs::read_to_string(&source.location) {
+                        Ok(text) => {
+                            let playlist = livetv::parse_m3u(&text);
+                            channels.extend(playlist.channels);
+                        }
+                        Err(_) => notes.push(format!("could not read {}", source.label())),
+                    },
+                    "xtream" => {
+                        let cats = get_text_timeout(
+                            &client,
+                            &livetv::xtream_api_url(
+                                &source.location,
+                                &source.username,
+                                &source.password,
+                                "get_live_categories",
+                            ),
+                            Duration::from_secs(20),
+                        )
+                        .and_then(|t| livetv::parse_xtream_categories(&t))
+                        .unwrap_or_default();
+                        match get_text_timeout(
+                            &client,
+                            &livetv::xtream_api_url(
+                                &source.location,
+                                &source.username,
+                                &source.password,
+                                "get_live_streams",
+                            ),
+                            Duration::from_secs(30),
+                        )
+                        .and_then(|t| {
+                            livetv::parse_xtream_streams(
+                                &t,
+                                &source.location,
+                                &source.username,
+                                &source.password,
+                                &cats,
+                            )
+                        }) {
+                            Ok(list) => channels.extend(list),
+                            Err(e) => notes.push(format!("{}: {e}", source.label())),
+                        }
+                    }
+                    _ => match get_bytes(&client, &source.location, 30) {
+                        Ok(bytes) => {
+                            let text = String::from_utf8_lossy(&bytes);
+                            let playlist = livetv::parse_m3u(&text);
+                            if epg.programmes.is_empty() {
+                                if let Some(epg_url) = &playlist.epg_url {
+                                    if let Ok(epg_bytes) = get_bytes(&client, epg_url, 30) {
+                                        let plain = livetv::maybe_gunzip(&epg_bytes);
+                                        epg = livetv::parse_xmltv(
+                                            &String::from_utf8_lossy(&plain),
+                                        );
+                                    }
+                                }
+                            }
+                            channels.extend(playlist.channels);
+                        }
+                        Err(e) => notes.push(format!("{}: {e}", source.label())),
+                    },
+                }
+                // Explicit EPG URL (or Xtream xmltv.php) wins when set.
+                let epg_url = if !source.epg_url.is_empty() {
+                    Some(source.epg_url.clone())
+                } else if source.kind == "xtream" {
+                    Some(livetv::xtream_epg_url(
+                        &source.location,
+                        &source.username,
+                        &source.password,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(url) = epg_url {
+                    if let Ok(bytes) = get_bytes(&client, &url, 30) {
+                        let plain = livetv::maybe_gunzip(&bytes);
+                        let parsed = livetv::parse_xmltv(&String::from_utf8_lossy(&plain));
+                        if !parsed.programmes.is_empty() {
+                            epg = parsed;
+                        }
+                    }
+                }
+            }
+            if channels.is_empty() && !notes.is_empty() {
+                return Err(notes.join("; "));
+            }
+            Ok((channels, epg, notes.join("; ")))
+        })();
+        let _ = tx.send(NetEvent::LiveTv { gen, result });
+    });
+}
+
+/// For You: TMDB discover (movie + tv) for the user's top genres.
+pub fn fetch_for_you(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    key: String,
+    genres: Vec<String>,
+) {
+    std::thread::spawn(move || {
+        use crate::recommendations as rec;
+        let mut metas: Vec<addon::Meta> = Vec::new();
+        let mut last_err: Option<String> = None;
+        for tv in [false, true] {
+            let ids: Vec<u32> = genres
+                .iter()
+                .filter_map(|g| rec::tmdb_genre_id(g, tv))
+                .collect();
+            let url = rec::tmdb_discover_url(&key, tv, &ids);
+            match get_text_timeout(&client, &url, Duration::from_secs(15))
+                .and_then(|t| rec::parse_tmdb_discover(&t, tv))
+            {
+                Ok(list) => metas.extend(list),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        // Interleave movie/tv by rating so the grid mixes both.
+        metas.sort_by(|a, b| {
+            let ra = a.imdb_rating.as_deref().and_then(|r| r.parse::<f64>().ok()).unwrap_or(0.0);
+            let rb = b.imdb_rating.as_deref().and_then(|r| r.parse::<f64>().ok()).unwrap_or(0.0);
+            rb.partial_cmp(&ra).unwrap()
+        });
+        let result = if metas.is_empty() {
+            Err(last_err.unwrap_or_else(|| "TMDB returned nothing".into()))
+        } else {
+            Ok(metas)
+        };
+        let _ = tx.send(NetEvent::ForYou { gen, result });
+    });
+}
+
+/// Resolve a tmdb:movie:123 meta to its IMDb id (detail/picker need tt).
+pub fn resolve_tmdb(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    key: String,
+    meta: addon::Meta,
+) {
+    std::thread::spawn(move || {
+        use crate::recommendations as rec;
+        let parts: Vec<&str> = meta.id.split(':').collect();
+        let imdb_id = if parts.len() == 3 {
+            let tv = parts[1] == "tv";
+            let url = rec::tmdb_external_ids_url(&key, tv, parts[2]);
+            get_text_timeout(&client, &url, Duration::from_secs(15))
+                .ok()
+                .and_then(|t| rec::parse_tmdb_imdb_id(&t))
+        } else {
+            None
+        };
+        let _ = tx.send(NetEvent::TmdbResolved { meta, imdb_id });
+    });
+}
+
+fn trakt_post(
+    client: &reqwest::blocking::Client,
+    path: &str,
+    client_id: &str,
+    body: serde_json::Value,
+    bearer: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut req = client
+        .post(format!("{}{path}", crate::recommendations::TRAKT_API))
+        .header("Content-Type", "application/json")
+        .header("trakt-api-version", "2")
+        .header("trakt-api-key", client_id)
+        .timeout(Duration::from_secs(15))
+        .json(&body);
+    if let Some(token) = bearer {
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let resp = req.send().map_err(|e| friendly(&e))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().map_err(|e| friendly(&e))?;
+    Ok((status, text))
+}
+
+/// Trakt OAuth device flow step 1: request a device/user code.
+pub fn trakt_device_code(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    client_id: String,
+) {
+    std::thread::spawn(move || {
+        let result = trakt_post(
+            &client,
+            "/oauth/device/code",
+            &client_id,
+            serde_json::json!({"client_id": client_id}),
+            None,
+        )
+        .and_then(|(status, text)| {
+            crate::recommendations::parse_trakt_device_code(status, &text)
+        });
+        let _ = tx.send(NetEvent::TraktCode { gen, result });
+    });
+}
+
+/// Trakt OAuth device flow step 2: poll once for tokens.
+pub fn trakt_poll(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    client_id: String,
+    client_secret: String,
+    device_code: String,
+) {
+    std::thread::spawn(move || {
+        let outcome = match trakt_post(
+            &client,
+            "/oauth/device/token",
+            &client_id,
+            serde_json::json!({
+                "code": device_code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }),
+            None,
+        ) {
+            Ok((status, text)) => crate::recommendations::parse_trakt_poll(status, &text),
+            Err(_) => crate::recommendations::TraktPoll::Pending,
+        };
+        let _ = tx.send(NetEvent::TraktPoll { gen, outcome });
+    });
+}
+
+/// Trakt scrobble (start/pause/stop), fire-and-forget.
+pub fn trakt_scrobble(
+    client: reqwest::blocking::Client,
+    client_id: String,
+    access_token: String,
+    action: &'static str,
+    body: serde_json::Value,
+) {
+    std::thread::spawn(move || {
+        let _ = trakt_post(
+            &client,
+            &format!("/scrobble/{action}"),
+            &client_id,
+            body,
+            Some(&access_token),
+        );
+    });
+}
+
+/// GitHub latest-release check (notify only).
+pub fn check_update(client: reqwest::blocking::Client, tx: Sender<NetEvent>) {
+    std::thread::spawn(move || {
+        let result = client
+            .get(crate::update::RELEASES_URL)
+            .header("Accept", "application/vnd.github+json")
+            .timeout(Duration::from_secs(10))
+            .send()
+            .map_err(|e| friendly(&e))
+            .and_then(|resp| {
+                if resp.status().as_u16() == 404 {
+                    return Err("No published release yet".to_string());
+                }
+                resp.error_for_status()
+                    .map_err(|e| friendly(&e))?
+                    .text()
+                    .map_err(|e| friendly(&e))
+            })
+            .and_then(|t| crate::update::parse_release(&t, env!("CARGO_PKG_VERSION")));
+        let _ = tx.send(NetEvent::UpdateCheck { result });
     });
 }
