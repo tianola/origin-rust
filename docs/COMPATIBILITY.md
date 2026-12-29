@@ -6,7 +6,7 @@ This page separates *verified*, *expected to work*, and *untested*
 so nobody has to guess. If your hardware is in the untested column,
 a careful report (see SUPPORT.md) genuinely moves this page.
 
-Last updated for 0.6.0 (29/12/2026).
+Last updated for 0.8.0 (29/12/2026).
 
 ## Verified
 
@@ -20,7 +20,7 @@ Last updated for 0.6.0 (29/12/2026).
 | Playback | libmpv 0.42 render API, video under glass chrome; Big Buck Bunny (CC-BY) torrent end-to-end on the PC: metadata 2.0 s, first byte 0.05 s, 13.6 MiB/s, pause/resume | 0.4.0 verification |
 | Live TV parsing | Public iptv-org Greek playlist: 76 channels / 14 groups; gzip XMLTV EPG fixture (now/next) | 0.6.0 selftests (VM + PC) |
 | Watch Together | Two-endpoint sync selftest PASS (hello, state, guest pause, wrong-PIN refusal) | 0.6.0 selftests (VM + PC) |
-| Linux (dev only) | Release build under Xvfb (Mesa llvmpipe, OpenGL 4.5 core), screenshots + `cargo test` 63/63 at 0.6.0 | Every release |
+| Linux (dev only) | Release build under Xvfb (Mesa llvmpipe, OpenGL 4.5 core), screenshots + `cargo test` 115/115 at 0.8.0 (63/63 at 0.6.0) | Every release |
 | Binary | PE32+ x64, imports are Windows system DLLs + UCRT only; libmpv/ANGLE loaded at runtime | Checked per release |
 
 Software-GL frame times from the Linux VM (llvmpipe, throttled) are
@@ -50,7 +50,11 @@ performance claims.
 | 4K displays | **Unverified.** Layout is 1920×1080 units letterboxed/scaled; screenshots verified up to 1920×1080. PBO readback cost at 4K is unmeasured; 4K video decode (HEVC/VP9/AV1 hardware vs software) through the pinned libmpv is unverified. RX 580 note from research: H.264/HEVC 10-bit hardware decode, no VP9/AV1 hardware decode — but that is a datasheet statement, not a measured result in this app |
 | HDR displays / HDR streams | Detection only; passthrough unverified (above) |
 | High-refresh (120 Hz+) displays | Untested. Pacing is manual ~16.6 ms in PBO/GDI modes, i.e. ~60 fps by design today |
-| Multi-monitor / mixed DPI | Untested beyond window clamping to the monitor and maximized default |
+| Multi-monitor | **Untested.** One monitor only on the verified machine. Window clamping to the current monitor and maximized default are implemented; moving between monitors, spanning, and monitor disconnect/reconnect have never been exercised |
+| DPI scaling (100%/125%/150%/200%, mixed-DPI monitors) | **Untested.** Layout is 1920×1080 units letterboxed/scaled to the window; screenshots verified at 1920×1080, 1280×720 and 962×541 window sizes on one display at its default scaling. Per-monitor DPI awareness, text sharpness at 125–200%, and dragging between differently-scaled monitors are unverified — blurry or mis-scaled UI there would be a bug report we want, not a surprise we deny |
+| Protocol handlers (`magnet:`/`stremio:`) + autostart (0.8.0) | Wired into Settings rows 10–12 (opt-in Enter/click only, per-user HKCU, another app's registration shown honestly and taken over only after a second confirming press, unregister removes only our own), cross-compiled and unit-tested (quoting, registry paths, ownership, deep-link hostile inputs); **never enabled on a real Windows machine yet**, by design. First verification must cover: opt-in register, browser link click reaches the app (magnet queues a download, stremio installs/opens detail), autostart at sign-in, unregister leaves another client's handler intact |
+| Tray icon (0.8.0) | Wired behind a **default-off** Settings toggle (row 13): `Shell_NotifyIconW` icon, winit window-procedure subclass for the callback message, Show/Quit popup menu, `TaskbarCreated` re-add; message decoding unit-tested and the Windows build links. **Untested on real Windows** — first enablement must cover icon appears/disappears with the toggle, left-click restore, right-click menu, Quit exits cleanly, explorer restart re-adds |
+| Settings backup export/import, crash bundle (0.8.0) | Wired into Settings rows 14–16: export/import via `origin-rust-backup.json` in the download folder (import previews dropped-secret/warning/addon counts, applies on second press, addons never auto-installed), crash bundle is a local redacted folder (version/OS/GPU/settings/log tail, nothing uploaded). Logic unit-tested incl. hostile imports and planted-secret redaction; no real support round-trip yet, and the Windows download-folder paths are unverified on a real machine |
 | Real DLNA renderer (TV) | Code verified against a mock renderer; no real TV found on the test LANs yet |
 | Real Stremio account sign-in | Code + fixture/mock tests verified; live sign-in with a real account is the owner's step and had not been done as of 0.6.0 notes. Wrong-password/offline states are implemented |
 | Gamepad hardware | XInput mapping implemented and unit-tested; treat specific controllers as unverified until reported |

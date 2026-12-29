@@ -148,6 +148,14 @@ pub struct Renderer {
     viewport: (i32, i32, i32, i32),
     pub window_size: (i32, i32),
     u_blur: Option<glow::UniformLocation>,
+    /// Accessibility text scale (1.0 / 1.15 / 1.30), set by App from
+    /// Settings every frame. Applied inside the text layout path so
+    /// every measurement (text_width/ellipsize/wrap) agrees with what
+    /// is drawn; layout positions stay in 1920x1080 units.
+    pub text_scale: f32,
+    /// Accessibility high contrast: near-opaque panels, visible
+    /// borders, and boosted text alpha (see glass()/text_lh()).
+    pub high_contrast: bool,
 }
 
 const VERT: &str = r#"#version 330 core
@@ -401,6 +409,8 @@ impl Renderer {
                 viewport: (0, 0, 1920, 1080),
                 window_size: (1920, 1080),
                 u_blur,
+                text_scale: 1.0,
+                high_contrast: false,
             })
         }
     }
@@ -889,6 +899,23 @@ impl Renderer {
     pub fn glass(&mut self, r: Rect, radius: f32, tint: Color) {
         let white = self.white;
         self.shadow(r, radius, 30.0, BLACK.alpha(0.38));
+        // High contrast: translucent light glass (white text on a
+        // barely-there tint over artwork) becomes a near-opaque dark
+        // panel; already-opaque tints (white/green pills, dark cards)
+        // just go fully opaque. A bright border is stroked after, so
+        // panel edges never depend on the backdrop. The liquid-glass
+        // material itself (blur/refraction) is unchanged.
+        let tint = if self.high_contrast {
+            let [cr, cg, cb, ca] = tint.0;
+            let lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+            if lum > 0.7 && ca < 0.6 {
+                Color::rgba(10, 10, 14, 222)
+            } else {
+                Color([cr, cg, cb, ca.max(0.94)])
+            }
+        } else {
+            tint
+        };
         self.quad(
             white,
             r,
@@ -898,10 +925,34 @@ impl Renderer {
             MODE_GLASS,
             0.0,
         );
+        if self.high_contrast {
+            self.stroke(r, radius, 2.5, WHITE.alpha(0.85));
+        }
+    }
+
+    /// Keyboard focus ring: a bright double ring (dark halo + white
+    /// core) that stays legible over artwork and glass alike. App
+    /// decides visibility from the last input modality; this only
+    /// draws. High contrast makes it thicker.
+    pub fn focus_ring(&mut self, r: Rect, radius: f32) {
+        let w = if self.high_contrast { 6.0 } else { 4.5 };
+        self.stroke(r.inset(-4.0), radius + 4.0, w + 3.5, BLACK.alpha(0.8));
+        // Green core stays distinct from white high-contrast borders
+        // and from artwork; the dark halo separates it from green
+        // primary buttons.
+        self.stroke(r.inset(-4.0), radius + 4.0, w, Color::rgb(74, 222, 128));
     }
 
     /// Liquid-glass ring (focus frame around a card).
     pub fn glass_ring(&mut self, r: Rect, radius: f32, width: f32, tint: Color) {
+        let (width, tint) = if self.high_contrast {
+            (
+                width.max(6.0),
+                Color([tint.0[0], tint.0[1], tint.0[2], 1.0]),
+            )
+        } else {
+            (width, tint)
+        };
         let white = self.white;
         let pad = width;
         let cx = r.x + r.w / 2.0;
@@ -1100,6 +1151,10 @@ impl Renderer {
         max_width: Option<f32>,
         line_height: f32,
     ) -> Rc<Layout> {
+        // Accessibility text scale: shape at the scaled size so glyph
+        // placement, measured widths and wrapping all use the same
+        // (larger) metrics. max_width stays in layout units.
+        let size = size * self.text_scale.clamp(1.0, 1.3);
         let key = (
             text.to_string(),
             size.to_bits(),
@@ -1259,6 +1314,20 @@ impl Renderer {
                 entry.uv,
             ));
         }
+        // High contrast: faint secondary text (alpha 0.45-0.7) is
+        // lifted toward full strength; dark text on bright pills is
+        // left alone (it is already the high-contrast side).
+        let color = if self.high_contrast {
+            let [cr, cg, cb, ca] = color.0;
+            let lum = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+            if lum > 0.5 && ca < 1.0 {
+                Color([cr, cg, cb, (ca * 1.5 + 0.3).min(1.0)])
+            } else {
+                color
+            }
+        } else {
+            color
+        };
         let atlas = self.atlas;
         for (r, uv) in quads {
             self.quad(atlas, r, uv, [color; 4], 0.0, MODE_TEXT, 0.0);

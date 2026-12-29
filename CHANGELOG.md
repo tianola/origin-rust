@@ -11,6 +11,52 @@ Origin Rust is unofficial and not affiliated with Stremio. It ships
 empty: no account, no keys, no bundled addons beyond the public
 Cinemeta catalog and WatchHub listings, no channel lists.
 
+## [0.8.0] — 2026-12-29 — Deep links, Windows integration, backup
+
+- **Deep links**: any non-flag argument (protocol-handler/browser
+  launch) is validated by a pure parser before anything acts on it.
+  `magnet:` links (v1, base32, hybrid) are rebuilt canonically and
+  queued through the existing torrent-download flow; v2-only
+  magnets get an honest "cannot be played yet" toast.
+  `stremio://…/manifest.json` and `https://…/manifest.json` go
+  through the existing addon install flow (URL never logged — its
+  query may carry config secrets). `stremio://detail/<type>/<id>`
+  opens the title (episode ids open the series) and fetches full
+  meta. Hostile input (`javascript:`, `file:`, homograph schemes,
+  traversal, userinfo, controls, oversized) is rejected with a
+  toast; the raw argument never reaches a shell or a log.
+- **Settings integration rows** (17 rows, scrollable): magnet and
+  stremio protocol-handler toggles, start-with-Windows, tray icon,
+  export settings, import settings, crash report bundle. Handlers
+  and autostart are per-user (`HKCU`), **opt-in only** — nothing
+  registers at startup or install; a registration owned by another
+  app is shown honestly and taken over only after a second,
+  confirming press, and turning off only removes our own.
+- **Tray icon**: wired (Shell_NotifyIconW + window-procedure
+  subclass for the callback, Show/Quit menu, explorer-restart
+  re-add) but **default off** behind its Settings toggle.
+- **Backup**: export writes secret-free `origin-rust-backup.json`
+  to the download folder (addon manifest URLs sanitised). Import
+  reads that fixed filename, previews first (dropped secret-field,
+  warning and addon counts shown), applies only on a second press;
+  addons are listed, never auto-installed. **Crash bundle** creates
+  a local, redacted support folder (version/OS/GPU/settings/log
+  tail) in the download folder — nothing is uploaded, no telemetry.
+- **First-run onboarding, keyboard-shortcut overlay (`?`),
+  accessibility settings** (text size 100/115/130%, high contrast,
+  focus rings), Greek dictionary grown to 678 keys.
+- **Security fix**: external links from addons open in the browser
+  only for http/https; `file:`/`javascript:`/other schemes and
+  userinfo URLs are blocked with an honest toast. Picker best-pick
+  banner hint corrected to `B` (Enter plays the focused stream).
+- Verified: `cargo test --release` 115/115, clippy correctness
+  clean, Windows x64 cross-build links, Settings integration rows
+  fixture screenshot inspected
+  (`screenshots/verify-settings-0.8.0.png`, 1280×720). **Not yet
+  verified on real Windows**: protocol handlers, autostart and the
+  tray icon have never been enabled on the owner's PC (by design);
+  first enablement there is the real test (docs/COMPATIBILITY.md).
+
 ## [0.7.0] — 2026-12-29 — Foundations, installer, auto-update
 
 - NSIS per-user installer actually built and verified on Windows

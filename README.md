@@ -32,7 +32,26 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — 0.7.0, honestly (long-term foundations + installer + auto-update)
+## Status — 0.8.0, honestly (deep links + Windows integration + backup)
+
+New in 0.8.0: validated deep links (`magnet:` → torrent download,
+`stremio://…/manifest.json` → addon install, `stremio://detail/…`
+→ title page; hostile schemes rejected, raw links never logged or
+shelled), Settings rows for opt-in per-user `magnet:`/`stremio:`
+protocol handlers and start-with-Windows (another app's
+registration is shown honestly and taken over only after a second
+confirming press; nothing registers at startup or install), a
+tray icon behind a default-off Settings toggle (Show/Quit menu),
+secret-free settings export/import (`origin-rust-backup.json` in
+the download folder; import previews dropped-secret/warning/addon
+counts and applies only on a second press, addons never
+auto-install), a local redacted crash-report bundle (nothing
+uploaded, no telemetry), first-run onboarding, `?` shortcut
+overlay, accessibility settings (text size, high contrast), Greek
+dictionary at 678 keys, and an http/https-only allowlist for
+addon external links. Handlers/autostart/tray are cross-compiled
+and unit-tested but have **never been enabled on a real Windows
+machine yet** — see docs/COMPATIBILITY.md. Tests 115/115.
 
 New in 0.7.0: NSIS per-user installer (Start Menu, optional desktop
 shortcut, uninstaller, user data preserved), real auto-update
@@ -45,7 +64,7 @@ after the owner's Actions minutes reset on 01/01/2027 — see
 architecture/release/compatibility/privacy docs, third-party
 notices, and a GitHub Pages-ready site in `site/`.
 
-Everything from 0.6.0 below still applies.
+Everything from 0.7.0/0.6.0 below still applies.
 
 What works today (verified, see "Verification" below):
 
@@ -321,6 +340,17 @@ installed — it is a portable folder. Release zip:
 DLLs, fonts, licences, README) with a `.sha256` sidecar.
 
 ## Verification
+
+29/12/2026 (0.8.0, integration): `cargo test --release` 115/115
+(deep-link hostile-input suite, registry quoting/ownership,
+backup secret-drop + hostile import, crash-bundle redaction,
+external-URL allowlist, i18n coverage, onboarding/shortcuts/a11y);
+clippy correctness clean; Windows x64 cross-build links with the
+tray subclass. Fixture screenshot of the Settings integration
+rows inspected: `screenshots/verify-settings-0.8.0.png`
+(1280×720, rows 11–16 in frame). Protocol handlers, autostart and
+tray have not been enabled on real Windows yet — untested there,
+by design.
 
 29/12/2026 (0.6.0, Phase 3 content + Phase 4 polish, one run):
 `cargo test --release` 63/63 (+ discover sources/filters, M3U/Xtream/

@@ -23,6 +23,20 @@ pub struct Settings {
     pub language: String,
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Accessibility text size: 100 | 115 | 130 (percent).
+    #[serde(default = "default_text_scale")]
+    pub text_scale_pct: u32,
+    /// Accessibility: stronger panel opacity, borders and text.
+    #[serde(default)]
+    pub high_contrast: bool,
+    /// First-run onboarding has been shown (finished or skipped).
+    /// Re-openable any time from Settings.
+    #[serde(default)]
+    pub onboarding_done: bool,
+    /// Windows tray icon while the app runs. Default OFF: showing a
+    /// tray icon is a behaviour change the user opts into in Settings.
+    #[serde(default)]
+    pub tray_icon: bool,
 }
 
 fn default_present() -> String {
@@ -37,6 +51,9 @@ fn default_language() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_text_scale() -> u32 {
+    100
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -46,6 +63,10 @@ impl Default for Settings {
             download_dir: String::new(),
             language: default_language(),
             check_updates: true,
+            text_scale_pct: default_text_scale(),
+            high_contrast: false,
+            onboarding_done: false,
+            tray_icon: false,
         }
     }
 }
@@ -76,6 +97,22 @@ impl Settings {
         }
         .to_string();
     }
+    /// Normalised text scale factor (1.0 / 1.15 / 1.30); any stored
+    /// value outside the three steps snaps to the nearest step.
+    pub fn text_scale(&self) -> f32 {
+        match self.text_scale_pct {
+            0..=107 => 1.0,
+            108..=122 => 1.15,
+            _ => 1.30,
+        }
+    }
+    pub fn cycle_text_scale(&mut self) {
+        self.text_scale_pct = match self.text_scale_pct {
+            100 => 115,
+            115 => 130,
+            _ => 100,
+        };
+    }
     pub fn cycle_cache(&mut self) {
         const STEPS: [f64; 6] = [2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
         let idx = STEPS
@@ -100,12 +137,33 @@ mod tests {
         s.cycle_present();
         assert_eq!(s.present_mode, "pbo");
         s.language = "el".into();
+        assert_eq!(s.text_scale(), 1.0);
+        s.cycle_text_scale();
+        assert_eq!(s.text_scale_pct, 115);
+        s.cycle_text_scale();
+        assert_eq!(s.text_scale(), 1.30);
+        s.cycle_text_scale();
+        assert_eq!(s.text_scale_pct, 100);
+        s.text_scale_pct = 130;
+        s.high_contrast = true;
+        s.onboarding_done = true;
+        s.tray_icon = true;
         s.cycle_cache();
         assert_eq!(s.cache_cap_gb, 50.0);
         s.save();
         let loaded = Settings::load();
         assert_eq!(loaded.language, "el");
         assert_eq!(loaded.present_mode, "pbo");
+        assert_eq!(loaded.text_scale_pct, 130);
+        assert!(loaded.high_contrast);
+        assert!(loaded.onboarding_done);
+        assert!(loaded.tray_icon);
+        // Pre-0.8 settings files (missing the new fields) still load.
+        let old: Settings = serde_json::from_str(r#"{"language":"el"}"#).expect("old settings");
+        assert_eq!(old.text_scale_pct, 100);
+        assert!(!old.high_contrast);
+        assert!(!old.onboarding_done);
+        assert!(!old.tray_icon, "tray icon must default off");
         std::env::remove_var("ORIGIN_DATA_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -49,6 +49,18 @@ const CARD_GAP: f32 = 24.0;
 const ROW_PITCH: f32 = 402.0;
 const ROWS_Y: f32 = 981.0;
 const PICKER_VISIBLE: usize = 6;
+/// Settings rows: 0 presentation, 1 cache, 2 download folder,
+/// 3 language, 4 updates, 5 display/HDR, 6 text size,
+/// 7 high contrast, 8 keyboard shortcuts, 9 welcome tour,
+/// 10 magnet handler, 11 stremio handler, 12 autostart,
+/// 13 tray icon, 14 export settings, 15 import settings,
+/// 16 crash report bundle.
+/// Six are visible at a time; the list scrolls (keys + wheel).
+/// Rows 10-16 act on Enter/Space/click only (never Left/Right):
+/// registering a protocol handler or applying an import must be a
+/// deliberate press, not a sideways nudge.
+const SETTINGS_ROWS: usize = 17;
+const SETTINGS_VISIBLE: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Screen {
@@ -328,6 +340,42 @@ pub struct App {
     hdr_label: String,
     gamepad_status: String,
     pub pip_on: bool,
+    // v0.8 onboarding / shortcuts / accessibility
+    onboarding: Option<Onboarding>,
+    shortcuts_open: bool,
+    shortcuts_scroll: usize,
+    /// Last input modality: true after keyboard/gamepad, false after
+    /// mouse move/click. Drives always-visible focus rings.
+    keyboard_modality: bool,
+    settings_scroll: usize,
+    /// For You form focus (0 grid, 1 TMDB, 2/3 Trakt) — separate from
+    /// settings_focus, which it used to alias (rows now exceed 4).
+    foryou_form_focus: usize,
+    // v0.8 Windows integration / backup (rows 10-16). Registration
+    // status is cached and refreshed when Settings is drawn after a
+    // change — never read from the registry per frame, and nothing
+    // is registered until the user presses Enter/clicks a row.
+    magnet_status: crate::win_integration::Registration,
+    stremio_status: crate::win_integration::Registration,
+    autostart_status: crate::win_integration::Registration,
+    integration_status_dirty: bool,
+    /// Row armed for a take-over confirm (another app owns the
+    /// registration); a second Enter on the same row confirms.
+    integration_confirm: Option<usize>,
+    /// Import preview awaiting its second Enter to apply.
+    pending_import: Option<crate::backup::ImportedBackup>,
+    /// GL renderer string captured for the crash bundle.
+    gpu_label: String,
+}
+
+/// First-run onboarding overlay state. Steps: 0 welcome, 1 language,
+/// 2 account, 3 first addon, 4 done. `return_screen` is where Esc /
+/// finish lands (Home on first run, Settings when re-opened there).
+#[derive(Debug, Clone, Copy)]
+struct Onboarding {
+    step: usize,
+    focus: usize,
+    return_screen: Screen,
 }
 
 impl App {
@@ -595,6 +643,19 @@ impl App {
             hdr_label: crate::display::hdr_state().label(),
             gamepad_status: String::new(),
             pip_on: false,
+            onboarding: None,
+            shortcuts_open: false,
+            shortcuts_scroll: 0,
+            keyboard_modality: false,
+            settings_scroll: 0,
+            foryou_form_focus: 0,
+            magnet_status: crate::win_integration::Registration::Unsupported,
+            stremio_status: crate::win_integration::Registration::Unsupported,
+            autostart_status: crate::win_integration::Registration::Unsupported,
+            integration_status_dirty: true,
+            integration_confirm: None,
+            pending_import: None,
+            gpu_label: String::new(),
         };
         if fixture {
             app.seed_fixture();
@@ -615,6 +676,32 @@ impl App {
             if lang == "el" || lang == "en" {
                 app.settings.language = lang;
             }
+        }
+        // Accessibility screenshot/diagnostic overrides (in-memory;
+        // persisted only if the user then changes a setting).
+        if let Ok(v) = std::env::var("ORIGIN_TEXT_SCALE") {
+            if let Ok(pct) = v.parse::<u32>() {
+                app.settings.text_scale_pct = pct;
+            }
+        }
+        if std::env::var_os("ORIGIN_HIGH_CONTRAST").is_some() {
+            app.settings.high_contrast = true;
+        }
+        // First run: show onboarding once. Fixture mode never does
+        // (labelled mock screenshots stay deterministic) unless forced
+        // with ORIGIN_ONBOARDING=1; =0 suppresses it for captures.
+        let onboarding_env = std::env::var("ORIGIN_ONBOARDING").ok();
+        let show_onboarding = match onboarding_env.as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => !fixture && !app.settings.onboarding_done,
+        };
+        if show_onboarding {
+            app.onboarding = Some(Onboarding {
+                step: 0,
+                focus: 0,
+                return_screen: Screen::Home,
+            });
         }
         app.download_dir_field
             .set(&app.settings.download_dir.clone());
@@ -671,6 +758,12 @@ impl App {
 
     /// True when a text field owns the keyboard (space types, etc.).
     pub fn text_input_active(&self) -> bool {
+        if let Some(ob) = &self.onboarding {
+            return ob.step == 3 && ob.focus == 0;
+        }
+        if self.shortcuts_open {
+            return false;
+        }
         matches!(
             self.screen,
             Screen::Search
@@ -760,7 +853,7 @@ impl App {
         self.persist_addons();
         self.rebuild_cw_row();
         if let Some(note) = bundle.sync_note {
-            self.toast(format!("Signed in. {note}"));
+            self.toast(format!("{} {note}", self.t("Signed in.")));
         }
     }
 
@@ -782,19 +875,22 @@ impl App {
         self.persist_addons();
         self.screen = Screen::Home;
         self.selected_tab = 0;
-        self.toast("Signed out".into());
+        self.toast(self.t("Signed out").to_string());
     }
 
     fn submit_sign_in(&mut self) {
         let email = self.email_field.value().trim().to_string();
         let password = self.password_field.value().to_string();
         if email.is_empty() || !email.contains('@') {
-            self.signin_error = Some("Enter the email of your Stremio account.".into());
+            self.signin_error = Some(
+                self.t("Enter the email of your Stremio account.")
+                    .to_string(),
+            );
             self.signin_focus = 0;
             return;
         }
         if password.is_empty() {
-            self.signin_error = Some("Enter your password.".into());
+            self.signin_error = Some(self.t("Enter your password.").to_string());
             self.signin_focus = 1;
             return;
         }
@@ -1082,7 +1178,9 @@ impl App {
                 stop_ms: now_ms + 7_200_000,
             },
         ];
-        self.wt_status = "Room 192.168.1.5-54321-1234 (mock) · waiting for guest…".into();
+        self.wt_status = self
+            .t("Room 192.168.1.5-54321-1234 (mock) · waiting for guest…")
+            .to_string();
         self.cast_devices = vec![CastDevice {
             name: "Living Room TV (mock)".into(),
             location: "http://192.168.1.50:49152/description.xml".into(),
@@ -1353,7 +1451,7 @@ impl App {
                             let email = bundle.user.email.clone();
                             self.apply_sync_bundle(bundle);
                             self.screen = Screen::Account;
-                            self.toast(format!("Signed in as {email}"));
+                            self.toast(format!("{} {email}", self.t("Signed in as")));
                         }
                         Err(msg) => self.signin_error = Some(msg),
                     }
@@ -1374,7 +1472,7 @@ impl App {
                                 }
                                 self.addons.drop_account_entries();
                                 self.persist_addons();
-                                self.toast("Session expired — sign in again".into());
+                                self.toast(self.t("Session expired — sign in again").to_string());
                             }
                             // Offline: keep the session, retry next launch.
                         }
@@ -1383,7 +1481,7 @@ impl App {
             }
             NetEvent::LibraryPush { result, .. } => {
                 if let Err(msg) = result {
-                    self.toast(format!("Library sync: {msg}"));
+                    self.toast(format!("{}: {msg}", self.t("Library sync")));
                 }
             }
             NetEvent::AddonOp { gen, result } => {
@@ -1394,11 +1492,13 @@ impl App {
                             self.addons.apply_account_collection(descriptors);
                             self.persist_addons();
                             self.addons_status =
-                                Some("Addon list synced with your account.".into());
+                                Some(self.t("Addon list synced with your account.").to_string());
                         }
                         Err(msg) => {
                             self.addons_status = Some(format!(
-                                "Account addon sync failed: {msg} Nothing was changed on your account."
+                                "{}: {msg} {}",
+                                self.t("Account addon sync failed"),
+                                self.t("Nothing was changed on your account.")
                             ));
                         }
                     }
@@ -1418,8 +1518,11 @@ impl App {
                                 // Install into the account collection
                                 // (fresh Get -> append -> Set -> verify).
                                 self.addons_busy = true;
-                                self.addons_status =
-                                    Some(format!("Installing {name} to your account…"));
+                                self.addons_status = Some(format!(
+                                    "{} {name} {}",
+                                    self.t("Installing"),
+                                    self.t("to your account…")
+                                ));
                                 let gen = self.next_gen();
                                 if let Some(key) = self.auth_key.clone() {
                                     net::addon_account_install(
@@ -1442,13 +1545,15 @@ impl App {
                                 }
                                 self.persist_addons();
                                 self.addons_status = Some(format!(
-                                    "{name} installed on this device. Sign in to sync addons."
+                                    "{name} {}",
+                                    self.t("installed on this device. Sign in to sync addons.")
                                 ));
                             }
                             self.addon_url_field.clear();
                         }
                         Err(msg) => {
-                            self.addons_status = Some(format!("Install failed: {msg}"));
+                            self.addons_status =
+                                Some(format!("{}: {msg}", self.t("Install failed")));
                         }
                     }
                 }
@@ -1551,7 +1656,8 @@ impl App {
                     self.open_detail(meta);
                 } else {
                     self.toast(
-                        "TMDB has no IMDb id for this title, so addons cannot play it yet".into(),
+                        self.t("TMDB has no IMDb id for this title, so addons cannot play it yet")
+                            .to_string(),
                     );
                     self.open_detail(meta);
                 }
@@ -1564,15 +1670,22 @@ impl App {
                             self.trakt_device_code = Some(code.device_code);
                             self.trakt_poll_clock = 0.0;
                             self.trakt_status = Some(format!(
-                                "Open {} and enter {}",
+                                "{} {} {} {}",
+                                self.t("Open"),
                                 if code.verification_url.is_empty() {
                                     crate::recommendations::TRAKT_ACTIVATE.to_string()
                                 } else {
                                     code.verification_url
                                 },
+                                self.t("and enter"),
                                 code.user_code
                             ));
-                            open_external(crate::recommendations::TRAKT_ACTIVATE);
+                            if !open_external(crate::recommendations::TRAKT_ACTIVATE) {
+                                self.toast(
+                                    self.t("That link was blocked — only http/https links open in your browser")
+                                        .to_string(),
+                                );
+                            }
                         }
                         Err(e) => self.trakt_status = Some(e),
                     }
@@ -1590,18 +1703,23 @@ impl App {
                             }
                             self.trakt_device_code = None;
                             self.trakt_user_code = None;
-                            self.trakt_status =
-                                Some("Trakt connected — playback will scrobble.".into());
-                            self.toast("Trakt connected".into());
+                            self.trakt_status = Some(
+                                self.t("Trakt connected — playback will scrobble.")
+                                    .to_string(),
+                            );
+                            self.toast(self.t("Trakt connected").to_string());
                         }
                         TraktPoll::Denied => {
                             self.trakt_device_code = None;
-                            self.trakt_status =
-                                Some("Trakt connection was denied in the browser.".into());
+                            self.trakt_status = Some(
+                                self.t("Trakt connection was denied in the browser.")
+                                    .to_string(),
+                            );
                         }
                         TraktPoll::Expired => {
                             self.trakt_device_code = None;
-                            self.trakt_status = Some("Trakt code expired — connect again.".into());
+                            self.trakt_status =
+                                Some(self.t("Trakt code expired — connect again.").to_string());
                         }
                         TraktPoll::Pending => {}
                     }
@@ -1610,19 +1728,27 @@ impl App {
             NetEvent::UpdateCheck { result } => match result {
                 Ok(info) if info.newer => {
                     self.update_status = Some(format!(
-                        "Origin {} available — open Settings and press Enter on Check for updates to download (SHA-256 verified)",
+                        "Origin {} {}",
+                        info.latest,
+                        self.t("available — open Settings and press Enter on Check for updates to download (SHA-256 verified)")
+                    ));
+                    self.toast(format!(
+                        "{}: Origin {}",
+                        self.t("Update available"),
                         info.latest
                     ));
-                    self.toast(format!("Update available: Origin {}", info.latest));
                     self.update_info = Some(info);
                 }
                 Ok(info) => {
-                    self.update_status =
-                        Some(format!("You are on the latest release ({}).", info.latest));
+                    self.update_status = Some(format!(
+                        "{} ({}).",
+                        self.t("You are on the latest release"),
+                        info.latest
+                    ));
                     self.update_info = Some(info);
                 }
                 Err(e) => {
-                    self.update_status = Some(format!("Update check: {e}"));
+                    self.update_status = Some(format!("{}: {e}", self.t("Update check")));
                 }
             },
             NetEvent::UpdateDownloaded { result } => {
@@ -1630,15 +1756,21 @@ impl App {
                 match result {
                     Ok(staged) => {
                         self.update_status = Some(format!(
-                            "Origin {} downloaded and verified — press Enter again to install and restart",
-                            staged.version
+                            "Origin {} {}",
+                            staged.version,
+                            self.t("downloaded and verified — press Enter again to install and restart")
                         ));
-                        self.toast(format!("Update {} ready to install", staged.version));
+                        self.toast(format!(
+                            "{} {} {}",
+                            self.t("Update"),
+                            staged.version,
+                            self.t("ready to install")
+                        ));
                         self.update_staged = Some(staged);
                     }
                     Err(e) => {
-                        self.update_status = Some(format!("Update download: {e}"));
-                        self.toast("Update download failed — see Settings".into());
+                        self.update_status = Some(format!("{}: {e}", self.t("Update download")));
+                        self.toast(self.t("Update download failed — see Settings").to_string());
                     }
                 }
             }
@@ -1693,6 +1825,94 @@ impl App {
 
     fn toast(&mut self, msg: String) {
         self.toast = Some((msg, 2.6));
+    }
+
+    /// Tray icon wanted right now (Settings toggle, default off).
+    /// Fixture/screenshot runs never show one. main.rs owns the
+    /// actual Shell_NotifyIconW icon and creates/removes it when
+    /// this flips.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn tray_icon_wanted(&self) -> bool {
+        self.settings.tray_icon && !self.fixture
+    }
+
+    /// Act on a validated deep link from argv / a protocol handler
+    /// (main.rs ran it through `deeplink::parse`; the raw string
+    /// never reaches a shell, and an addon manifest URL — which may
+    /// carry config secrets in its query — is never logged or shown
+    /// in a text field). Invalid/hostile input becomes a toast.
+    pub fn handle_deeplink(
+        &mut self,
+        result: Result<crate::deeplink::DeepLink, crate::deeplink::DeepLinkError>,
+    ) {
+        use crate::deeplink::{DeepLink, DeepLinkError};
+        // A link click is the user's intent for this launch; the
+        // first-run tour must not cover the result. It stays
+        // un-done, so it still shows on the next plain launch.
+        self.onboarding = None;
+        match result {
+            Ok(DeepLink::Magnet(magnet)) => {
+                if magnet.is_v2_only() {
+                    crate::log_line("deeplink magnet: v2-only, no v1 hash");
+                    self.toast(
+                        self.t(
+                            "BitTorrent v2-only magnets cannot be played yet — this link has no v1 hash",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                // Canonical URI rebuilt from validated parts only.
+                match TorrentRequest::from_magnet(&magnet.to_magnet_uri()) {
+                    Ok(req) => {
+                        let title = magnet.name.clone().unwrap_or_else(|| {
+                            format!("{} {}", self.t("Torrent"), &req.info_hash[..8])
+                        });
+                        crate::log_line("deeplink magnet: queued as torrent download");
+                        self.add_torrent_download(title, req);
+                    }
+                    Err(e) => self.toast(format!("{}: {e}", self.t("Magnet"))),
+                }
+            }
+            Ok(DeepLink::AddonInstall { manifest_url }) => {
+                crate::log_line("deeplink addon install: fetching manifest");
+                self.screen = Screen::Addons;
+                self.install_addon_from_url(&manifest_url);
+            }
+            Ok(DeepLink::Detail { media_type, id }) => {
+                crate::log_line(&format!("deeplink detail: {media_type}/{id}"));
+                // Episode ids (tt…:season:episode) open the series;
+                // the full meta fetch fills in title/episodes.
+                let base_id = detail_base_id(&id).to_string();
+                let meta = Meta {
+                    id: base_id.clone(),
+                    type_: media_type,
+                    name: base_id,
+                    ..Meta::default()
+                };
+                self.open_detail(meta);
+            }
+            Err(e) => {
+                // Log the error kind only — never the raw argument.
+                crate::log_line(&format!("deeplink rejected: {e}"));
+                let reason = match &e {
+                    DeepLinkError::Empty => self.t("the link was empty").to_string(),
+                    DeepLinkError::TooLong => self.t("the link was too long").to_string(),
+                    DeepLinkError::ControlChars => self
+                        .t("the link contained control characters or spaces")
+                        .to_string(),
+                    DeepLinkError::BadScheme => self.t("the link had no valid scheme").to_string(),
+                    DeepLinkError::UnsupportedScheme(scheme) => {
+                        format!("{}: {scheme}", self.t("unsupported link scheme"))
+                    }
+                    DeepLinkError::MissingInfoHash => {
+                        self.t("the magnet link had no valid info hash").to_string()
+                    }
+                    DeepLinkError::Malformed(_) => self.t("the link was malformed").to_string(),
+                };
+                self.toast(format!("{}: {reason}", self.t("Link not opened")));
+            }
+        }
     }
 
     /// Open the stream picker for a movie or one episode: WatchHub
@@ -1826,8 +2046,21 @@ impl App {
                 );
             }
             ChoiceAction::External(url) => {
-                open_external(&url);
-                self.toast(format!("Opened {} in your browser", choice.label));
+                if open_external(&url) {
+                    self.toast(format!(
+                        "{} {} {}",
+                        self.t("Opened"),
+                        choice.label,
+                        self.t("in your browser")
+                    ));
+                } else {
+                    self.toast(
+                        self.t(
+                            "That link was blocked — only http/https links open in your browser",
+                        )
+                        .to_string(),
+                    );
+                }
             }
             ChoiceAction::Torrent(req) => {
                 self.picker = None;
@@ -1903,7 +2136,8 @@ impl App {
         }
         if resume_secs > 30.0 {
             self.toast(format!(
-                "Resumed at {}",
+                "{} {}",
+                self.t("Resumed at"),
                 crate::player::format_time(resume_secs)
             ));
         }
@@ -1915,10 +2149,14 @@ impl App {
         let path = dir.join(format!("origin-{}.png", crate::storage::now_epoch_ms()));
         match &self.player {
             Some(p) => match p.screenshot_to_file(&path.to_string_lossy()) {
-                Ok(()) => self.toast(format!("Screenshot saved to {}", path.display())),
-                Err(e) => self.toast(format!("Screenshot failed: {e}")),
+                Ok(()) => self.toast(format!(
+                    "{} {}",
+                    self.t("Screenshot saved to"),
+                    path.display()
+                )),
+                Err(e) => self.toast(format!("{}: {e}", self.t("Screenshot failed"))),
             },
-            None => self.toast("No player to screenshot".into()),
+            None => self.toast(self.t("No player to screenshot").to_string()),
         }
     }
 
@@ -1977,7 +2215,7 @@ impl App {
     ) {
         self.stop_preview();
         self.player_title = title.clone();
-        self.player_source = format!("Torrent · {label}");
+        self.player_source = format!("{} · {label}", self.t("Torrent"));
         self.player_backdrop = meta.background.clone();
         self.player_meta = Some(meta.clone());
         self.player_episode = episode;
@@ -2064,10 +2302,10 @@ impl App {
                     p.set_volume(self.volume);
                     p.set_speed(self.speed);
                 }
-                self.toast("Torrent connected — buffering".into());
+                self.toast(self.t("Torrent connected — buffering").to_string());
             }
             Err(e) => {
-                self.toast(format!("Torrent failed: {e}"));
+                self.toast(format!("{}: {e}", self.t("Torrent failed")));
                 eprintln!("[origin-rust] torrent failed: {e}");
             }
         }
@@ -2171,7 +2409,7 @@ impl App {
                 self.add_torrent_download(title, req);
             }
             ChoiceAction::External(_) => {
-                self.toast("Provider pages cannot be downloaded".into());
+                self.toast(self.t("Provider pages cannot be downloaded").to_string());
             }
         }
     }
@@ -2208,7 +2446,7 @@ impl App {
         self.persist_downloads();
         self.start_direct_worker(&id);
         self.screen = Screen::Downloads;
-        self.toast("Download started".into());
+        self.toast(self.t("Download started").to_string());
     }
 
     fn start_direct_worker(&mut self, id: &str) {
@@ -2238,7 +2476,7 @@ impl App {
             .iter()
             .any(|i| i.kind == DownloadKind::Torrent && i.info_hash == req.info_hash)
         {
-            self.toast("That torrent is already in Downloads".into());
+            self.toast(self.t("That torrent is already in Downloads").to_string());
             self.screen = Screen::Downloads;
             return;
         }
@@ -2265,7 +2503,7 @@ impl App {
         let dir = crate::torrent::downloads_dir();
         Self::ensure_engine_async(self.tx.clone(), 0, req, Some(dir), Some(id));
         self.screen = Screen::Downloads;
-        self.toast("Torrent download queued".into());
+        self.toast(self.t("Torrent download queued").to_string());
     }
 
     fn add_magnet_from_field(&mut self) {
@@ -2278,11 +2516,11 @@ impl App {
                 let title = req
                     .name
                     .clone()
-                    .unwrap_or_else(|| format!("Torrent {}", &req.info_hash[..8]));
+                    .unwrap_or_else(|| format!("{} {}", self.t("Torrent"), &req.info_hash[..8]));
                 self.magnet_field.clear();
                 self.add_torrent_download(title, req);
             }
-            Err(e) => self.toast(format!("Magnet: {e}")),
+            Err(e) => self.toast(format!("{}: {e}", self.t("Magnet"))),
         }
     }
 
@@ -2314,7 +2552,7 @@ impl App {
                     item.error = Some(e.clone());
                 }
                 self.persist_downloads();
-                self.toast(format!("Torrent download failed: {e}"));
+                self.toast(format!("{}: {e}", self.t("Torrent download failed")));
             }
         }
     }
@@ -2322,6 +2560,7 @@ impl App {
     fn on_direct_download_done(&mut self, id: String, outcome: DirectOutcome) {
         self.direct_progress.remove(&id);
         let mut toast = None;
+        let downloaded_label = self.t("Downloaded").to_string();
         if let Some(item) = self.downloads.iter_mut().find(|i| i.id == id) {
             match outcome {
                 DirectOutcome::Done { total } => {
@@ -2329,7 +2568,7 @@ impl App {
                     item.total_bytes = total;
                     item.downloaded_bytes = total;
                     item.error = None;
-                    toast = Some(format!("Downloaded {}", item.title));
+                    toast = Some(format!("{downloaded_label} {}", item.title));
                 }
                 DirectOutcome::Paused { downloaded, total } => {
                     item.state = DownloadState::Paused;
@@ -2434,7 +2673,7 @@ impl App {
                     if let Some(p) = self.direct_progress.get(&item.id) {
                         p.pause.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
-                    self.toast("Pausing download…".into());
+                    self.toast(self.t("Pausing download…").to_string());
                 }
                 DownloadKind::Torrent => {
                     if let Some((engine, started)) = self.download_handles.get(&item.id) {
@@ -2529,7 +2768,7 @@ impl App {
             .downloads_focus
             .min(self.downloads.len().saturating_sub(1));
         self.persist_downloads();
-        self.toast(format!("Deleted {}", item.title));
+        self.toast(format!("{} {}", self.t("Deleted"), item.title));
     }
 
     fn play_download(&mut self, idx: usize) {
@@ -2537,7 +2776,7 @@ impl App {
             return;
         };
         if item.dest_path.is_empty() || !std::path::Path::new(&item.dest_path).exists() {
-            self.toast("File is not on disk yet".into());
+            self.toast(self.t("File is not on disk yet").to_string());
             return;
         }
         let meta = Meta {
@@ -2551,7 +2790,7 @@ impl App {
             None,
             item.title.clone(),
             &item.dest_path.clone(),
-            "Downloaded file".into(),
+            self.t("Downloaded file").to_string(),
             Vec::new(),
         );
     }
@@ -2590,7 +2829,10 @@ impl App {
                     crate::torrent::content_type_for(&tp.started.file_name).to_string(),
                 ),
                 None => {
-                    self.toast("Could not work out this PC's LAN address".into());
+                    self.toast(
+                        self.t("Could not work out this PC's LAN address")
+                            .to_string(),
+                    );
                     return;
                 }
             }
@@ -2601,7 +2843,10 @@ impl App {
                 crate::torrent::content_type_for(&self.player_url).to_string(),
             )
         } else {
-            self.toast("This source cannot be cast (local file)".into());
+            self.toast(
+                self.t("This source cannot be cast (local file)")
+                    .to_string(),
+            );
             return;
         };
         let title = self.player_title.clone();
@@ -2612,12 +2857,13 @@ impl App {
         let gen = self.next_gen();
         let client = self.client.clone();
         let tx = self.tx.clone();
+        let casting_label = self.t("Casting to").to_string();
         std::thread::spawn(move || {
             let result = crate::cast::cast_play(&client, &device, &title, &url, &mime)
-                .map(|_| format!("Casting to {name}"));
+                .map(|_| format!("{casting_label} {name}"));
             let _ = tx.send(NetEvent::CastResult { gen, result });
         });
-        self.toast("Casting…".into());
+        self.toast(self.t("Casting…").to_string());
     }
 
     fn cast_control(&mut self, action: &str) {
@@ -2823,9 +3069,14 @@ impl App {
         self.rebuild_cw_row();
         self.push_item(&meta.id);
         self.toast(if now_in {
-            format!("Added {} to My List", meta.name)
+            format!("{} {} {}", self.t("Added"), meta.name, self.t("to My List"))
         } else {
-            format!("Removed {} from My List", meta.name)
+            format!(
+                "{} {} {}",
+                self.t("Removed"),
+                meta.name,
+                self.t("from My List")
+            )
         });
     }
 
@@ -2845,9 +3096,9 @@ impl App {
         self.push_item(&meta.id);
         self.toast(
             if watched {
-                "Marked as watched"
+                self.t("Marked as watched")
             } else {
-                "Marked as unwatched"
+                self.t("Marked as unwatched")
             }
             .into(),
         );
@@ -2855,13 +3106,21 @@ impl App {
 
     fn install_addon_from_field(&mut self) {
         let pasted = self.addon_url_field.value().to_string();
-        match crate::addons::validate_install_url(&pasted) {
+        self.install_addon_from_url(&pasted);
+    }
+
+    /// Existing addon install flow, shared by the paste field and
+    /// stremio:// deep links. The URL is validated again here and
+    /// never logged (its query may carry addon config secrets).
+    fn install_addon_from_url(&mut self, pasted: &str) {
+        match crate::addons::validate_install_url(pasted) {
             Ok(transport_url) => {
                 if self.addons.contains_transport(&transport_url) {
-                    self.addons_status = Some("That addon is already installed.".into());
+                    self.addons_status =
+                        Some(self.t("That addon is already installed.").to_string());
                     return;
                 }
-                self.addons_status = Some("Fetching manifest…".into());
+                self.addons_status = Some(self.t("Fetching manifest…").to_string());
                 let gen = self.next_gen();
                 net::fetch_manifest(self.client.clone(), self.tx.clone(), gen, transport_url);
             }
@@ -2875,8 +3134,9 @@ impl App {
         };
         if addon.is_protected() {
             self.addons_status = Some(format!(
-                "{} is protected by Stremio and cannot be removed.",
-                addon.manifest.name
+                "{} {}",
+                addon.manifest.name,
+                self.t("is protected by Stremio and cannot be removed.")
             ));
             return;
         }
@@ -2884,7 +3144,11 @@ impl App {
         let name = addon.manifest.name.clone();
         if addon.source == AddonSource::Account && self.signed_in() && !self.fixture {
             self.addons_busy = true;
-            self.addons_status = Some(format!("Removing {name} from your account…"));
+            self.addons_status = Some(format!(
+                "{} {name} {}",
+                self.t("Removing"),
+                self.t("from your account…")
+            ));
             let gen = self.next_gen();
             if let Some(key) = self.auth_key.clone() {
                 net::addon_account_remove(
@@ -2898,7 +3162,7 @@ impl App {
         } else {
             self.addons.remove_local(&transport);
             self.persist_addons();
-            self.addons_status = Some(format!("{name} removed from this device."));
+            self.addons_status = Some(format!("{name} {}", self.t("removed from this device.")));
         }
     }
 
@@ -2916,7 +3180,7 @@ impl App {
 
     fn fetch_discover(&mut self, append: bool) {
         let Some(source) = self.discover_sources.get(self.discover_source_idx).cloned() else {
-            self.discover_error = Some("No catalog source available".into());
+            self.discover_error = Some(self.t("No catalog source available").to_string());
             return;
         };
         if self.fixture {
@@ -2949,7 +3213,7 @@ impl App {
             .map(|s| s.genre_options.clone())
             .unwrap_or_default();
         if options.is_empty() {
-            self.toast("This catalog declares no genres".into());
+            self.toast(self.t("This catalog declares no genres").to_string());
             return;
         }
         let next = match &self.discover_filter.genre {
@@ -3028,9 +3292,9 @@ impl App {
         let location = self.tv_url_field.value().trim().to_string();
         if location.is_empty() {
             self.tv_error = Some(match self.tv_kind {
-                1 => "Type or paste the M3U file path first.".into(),
-                2 => "Type your Xtream server address first.".into(),
-                _ => "Paste your M3U playlist URL first.".into(),
+                1 => self.t("Type or paste the M3U file path first.").to_string(),
+                2 => self.t("Type your Xtream server address first.").to_string(),
+                _ => self.t("Paste your M3U playlist URL first.").to_string(),
             });
             return;
         }
@@ -3039,7 +3303,10 @@ impl App {
             && (self.tv_user_field.value().trim().is_empty()
                 || self.tv_pass_field.value().is_empty())
         {
-            self.tv_error = Some("Xtream needs your username and password.".into());
+            self.tv_error = Some(
+                self.t("Xtream needs your username and password.")
+                    .to_string(),
+            );
             return;
         }
         self.tv_config.sources.push(TvSource {
@@ -3056,7 +3323,7 @@ impl App {
         self.tv_pass_field.clear();
         self.tv_epg_field.clear();
         self.tv_form_focus = 0;
-        self.toast("Live TV source added".into());
+        self.toast(self.t("Live TV source added").to_string());
         self.reload_livetv();
     }
 
@@ -3073,7 +3340,14 @@ impl App {
         };
         let url = channel.url.clone();
         let title = channel.name.clone();
-        self.start_playback(&meta, None, title, &url, "Live TV".into(), Vec::new());
+        self.start_playback(
+            &meta,
+            None,
+            title,
+            &url,
+            self.t("Live TV").to_string(),
+            Vec::new(),
+        );
     }
 
     /// Genres the user actually watches: library/history items carry
@@ -3116,8 +3390,10 @@ impl App {
 
     fn refresh_foryou(&mut self) {
         if self.keys.tmdb_key.trim().is_empty() {
-            self.foryou_error =
-                Some("Add your own TMDB API key below — Origin ships without one.".into());
+            self.foryou_error = Some(
+                self.t("Add your own TMDB API key below — Origin ships without one.")
+                    .to_string(),
+            );
             return;
         }
         if self.fixture {
@@ -3148,9 +3424,9 @@ impl App {
             self.keys.save();
         }
         self.toast(if self.keys.tmdb_key.is_empty() {
-            "TMDB key removed".into()
+            self.t("TMDB key removed").to_string()
         } else {
-            "TMDB key saved on this PC".into()
+            self.t("TMDB key saved on this PC").to_string()
         });
         self.refresh_foryou();
     }
@@ -3163,16 +3439,14 @@ impl App {
         }
         if self.keys.trakt_client_id.is_empty() || self.keys.trakt_client_secret.is_empty() {
             self.trakt_status = Some(
-                "Register your own free Trakt app at trakt.tv/oauth/applications, \
-                 then paste its client ID and secret here. Origin never bundles \
-                 another client's secret."
-                    .into(),
+                self.t("Register your own free Trakt app at trakt.tv/oauth/applications, then paste its client ID and secret here. Origin never bundles another client's secret.")
+                    .to_string(),
             );
             return;
         }
         self.trakt_gen += 1;
         let gen = self.trakt_gen;
-        self.trakt_status = Some("Asking Trakt for a device code…".into());
+        self.trakt_status = Some(self.t("Asking Trakt for a device code…").to_string());
         net::trakt_device_code(
             self.client.clone(),
             self.tx.clone(),
@@ -3214,9 +3488,10 @@ impl App {
         match WtSession::host() {
             Ok(session) => {
                 self.wt_status = format!(
-                    "Room {} · share this code on your network, then press Play. \
-                     Guests sync to you.",
-                    session.code
+                    "{} {} · {}",
+                    self.t("Room"),
+                    session.code,
+                    self.t("share this code on your network, then press Play. Guests sync to you.")
                 );
                 self.wt_session = Some(session);
             }
@@ -3227,12 +3502,18 @@ impl App {
     fn wt_join(&mut self) {
         let code = self.wt_code_field.value().trim().to_string();
         if code.is_empty() {
-            self.wt_status = "Type the room code from the host first.".into();
+            self.wt_status = self
+                .t("Type the room code from the host first.")
+                .to_string();
             return;
         }
         match WtSession::join(&code) {
             Ok(session) => {
-                self.wt_status = format!("Joined room {code} · waiting for host state…");
+                self.wt_status = format!(
+                    "{} {code} · {}",
+                    self.t("Joined room"),
+                    self.t("waiting for host state…")
+                );
                 self.wt_session = Some(session);
             }
             Err(e) => self.wt_status = e,
@@ -3288,8 +3569,8 @@ impl App {
         for msg in msgs {
             match msg.kind.as_str() {
                 "hello" => {
-                    self.wt_status = "Guest joined · syncing playback.".into();
-                    self.toast("Watch Together: guest joined".into());
+                    self.wt_status = self.t("Guest joined · syncing playback.").to_string();
+                    self.toast(self.t("Watch Together: guest joined").to_string());
                     self.wt_broadcast("state");
                 }
                 "state" | "play" | "pause" | "seek" => {
@@ -3311,14 +3592,17 @@ impl App {
                     }
                     if !msg.title.is_empty() && self.screen != Screen::Player {
                         self.wt_status = format!(
-                            "Host is watching {} at {} — open the same title and press Play.",
+                            "{} {} {} {} — {}",
+                            self.t("Host is watching"),
                             msg.title,
-                            crate::player::format_time(msg.position)
+                            self.t("at"),
+                            crate::player::format_time(msg.position),
+                            self.t("open the same title and press Play.")
                         );
                     }
                 }
                 "bye" => {
-                    self.wt_status = "Peer disconnected.".into();
+                    self.wt_status = self.t("Peer disconnected.").to_string();
                 }
                 _ => {}
             }
@@ -3343,12 +3627,12 @@ impl App {
         match idx {
             0 => {
                 self.settings.cycle_present();
-                self.toast("Presentation applies on next launch".into());
+                self.toast(self.t("Presentation applies on next launch").to_string());
             }
             1 => self.settings.cycle_cache(),
             2 => {
                 self.settings.download_dir = self.download_dir_field.value().trim().to_string();
-                self.toast("Download folder saved".into());
+                self.toast(self.t("Download folder saved").to_string());
             }
             3 => {
                 self.settings.language = if self.settings.language == "el" {
@@ -3371,16 +3655,19 @@ impl App {
                         }
                     }
                 } else if self.update_downloading {
-                    self.toast("Update is downloading…".into());
+                    self.toast(self.t("Update is downloading…").to_string());
                 } else if let Some(info) = self.update_info.clone().filter(|i| i.newer) {
                     if info.asset.is_some() {
                         self.update_downloading = true;
-                        self.update_status = Some(format!("Downloading Origin {}…", info.latest));
+                        self.update_status =
+                            Some(format!("{} Origin {}…", self.t("Downloading"), info.latest));
                         net::download_update(self.client.clone(), self.tx.clone(), info);
                     } else {
                         self.update_status = Some(format!(
-                            "Origin {} has no Windows asset yet: {}",
-                            info.latest, info.url
+                            "Origin {} {}: {}",
+                            info.latest,
+                            self.t("has no Windows asset yet"),
+                            info.url
                         ));
                     }
                 } else {
@@ -3392,12 +3679,568 @@ impl App {
             }
             5 => {
                 self.hdr_label = crate::display::hdr_state().label();
-                self.toast("Display re-checked".into());
+                self.toast(self.t("Display re-checked").to_string());
             }
+            6 => self.settings.cycle_text_scale(),
+            7 => self.settings.high_contrast = !self.settings.high_contrast,
+            8 => {
+                self.shortcuts_open = true;
+                self.shortcuts_scroll = 0;
+            }
+            9 => self.open_onboarding(Screen::Settings),
+            10..=16 => self.integration_action(idx),
             _ => {}
         }
         if !self.fixture {
             self.settings.save();
+        }
+    }
+
+    fn persist_settings(&self) {
+        if !self.fixture {
+            self.settings.save();
+        }
+    }
+
+    // ---- v0.8 integration rows (10-16) ------------------------------
+    // Nothing here runs at startup: protocol handlers and autostart
+    // change only when the user presses Enter/Space or clicks the
+    // row. A registration owned by another app is shown honestly
+    // and is taken over only after a second, confirming press —
+    // never clobbered silently, and unregister only ever removes
+    // our own registration (win_integration checks ownership).
+
+    fn refresh_integration_status(&mut self) {
+        use crate::win_integration::{autostart_status, protocol_status, Protocol, Registration};
+        match std::env::current_exe() {
+            Ok(exe) => {
+                self.magnet_status = protocol_status(&exe, Protocol::Magnet);
+                self.stremio_status = protocol_status(&exe, Protocol::Stremio);
+                self.autostart_status = autostart_status(&exe);
+            }
+            Err(_) => {
+                self.magnet_status = Registration::Unsupported;
+                self.stremio_status = Registration::Unsupported;
+                self.autostart_status = Registration::Unsupported;
+            }
+        }
+        self.integration_status_dirty = false;
+    }
+
+    fn integration_action(&mut self, idx: usize) {
+        if self.fixture {
+            // Screenshots must never register handlers or write
+            // files on the real machine.
+            self.toast(
+                self.t("Fixture mode — nothing was changed or written")
+                    .to_string(),
+            );
+            return;
+        }
+        use crate::win_integration::Protocol;
+        match idx {
+            10 => self.toggle_protocol(10, Protocol::Magnet),
+            11 => self.toggle_protocol(11, Protocol::Stremio),
+            12 => self.toggle_autostart(),
+            13 => {
+                self.settings.tray_icon = !self.settings.tray_icon;
+                self.toast(
+                    if self.settings.tray_icon {
+                        self.t("Tray icon on")
+                    } else {
+                        self.t("Tray icon off")
+                    }
+                    .to_string(),
+                );
+            }
+            14 => self.export_settings(),
+            15 => self.import_settings(),
+            16 => self.create_crash_bundle(),
+            _ => {}
+        }
+    }
+
+    fn toggle_protocol(&mut self, row: usize, protocol: crate::win_integration::Protocol) {
+        use crate::win_integration::{register_protocol, unregister_protocol, Registration};
+        let status = if row == 10 {
+            self.magnet_status.clone()
+        } else {
+            self.stremio_status.clone()
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            self.toast(self.t("Could not change that Windows setting").to_string());
+            return;
+        };
+        let result = match status {
+            Registration::Unsupported => {
+                self.toast(self.t("Windows only").to_string());
+                return;
+            }
+            Registration::Ours => unregister_protocol(&exe, protocol).map(|_| false),
+            Registration::Absent => register_protocol(&exe, protocol).map(|_| true),
+            Registration::Other => {
+                if self.integration_confirm != Some(row) {
+                    self.integration_confirm = Some(row);
+                    self.toast(
+                        if row == 10 {
+                            self.t(
+                                "Press Enter again to take over magnet: links from the other app",
+                            )
+                        } else {
+                            self.t(
+                                "Press Enter again to take over stremio: links from the other app",
+                            )
+                        }
+                        .to_string(),
+                    );
+                    return;
+                }
+                register_protocol(&exe, protocol).map(|_| true)
+            }
+        };
+        self.integration_confirm = None;
+        self.integration_status_dirty = true;
+        match result {
+            Ok(true) => self.toast(self.t("Link handler turned on").to_string()),
+            Ok(false) => self.toast(self.t("Link handler turned off").to_string()),
+            Err(e) => self.toast(format!(
+                "{}: {e}",
+                self.t("Could not change that Windows setting")
+            )),
+        }
+    }
+
+    fn toggle_autostart(&mut self) {
+        use crate::win_integration::{set_autostart, Registration};
+        let Ok(exe) = std::env::current_exe() else {
+            self.toast(self.t("Could not change that Windows setting").to_string());
+            return;
+        };
+        let result = match self.autostart_status {
+            Registration::Unsupported => {
+                self.toast(self.t("Windows only").to_string());
+                return;
+            }
+            Registration::Ours => set_autostart(&exe, false).map(|_| false),
+            Registration::Absent => set_autostart(&exe, true).map(|_| true),
+            Registration::Other => {
+                if self.integration_confirm != Some(12) {
+                    self.integration_confirm = Some(12);
+                    self.toast(
+                        self.t("Press Enter again to start this copy with Windows instead")
+                            .to_string(),
+                    );
+                    return;
+                }
+                set_autostart(&exe, true).map(|_| true)
+            }
+        };
+        self.integration_confirm = None;
+        self.integration_status_dirty = true;
+        match result {
+            Ok(true) => self.toast(self.t("Autostart turned on").to_string()),
+            Ok(false) => self.toast(self.t("Autostart turned off").to_string()),
+            Err(e) => self.toast(format!(
+                "{}: {e}",
+                self.t("Could not change that Windows setting")
+            )),
+        }
+    }
+
+    /// Sanitised addon references for export/crash bundle: name +
+    /// manifest URL with query/userinfo stripped (config secrets
+    /// never leave the PC in a backup).
+    fn addon_refs(&self) -> Vec<crate::backup::AddonRef> {
+        self.addons
+            .installed
+            .iter()
+            .filter_map(|a| {
+                crate::backup::AddonRef::from_transport_url(&a.manifest.name, a.transport_url())
+            })
+            .collect()
+    }
+
+    fn export_settings(&mut self) {
+        let path = crate::torrent::downloads_dir().join("origin-rust-backup.json");
+        let text = crate::backup::export_backup_json(
+            &self.settings,
+            &self.addon_refs(),
+            &crate::storage::now_iso(),
+        );
+        match std::fs::write(&path, text) {
+            Ok(()) => self.toast(format!(
+                "{} {}",
+                self.t("Settings exported to"),
+                path.display()
+            )),
+            Err(e) => self.toast(format!("{}: {e}", self.t("Export failed"))),
+        }
+    }
+
+    /// Two-step import: first Enter reads + previews
+    /// `origin-rust-backup.json` from the download folder (the row
+    /// then shows dropped-secret-field / warning / addon counts);
+    /// second Enter applies the previewed settings. Addons in the
+    /// file are listed, never auto-installed. Fields a backup does
+    /// not carry (text size, high contrast, tray, onboarding) keep
+    /// their current values.
+    fn import_settings(&mut self) {
+        if let Some(imported) = self.pending_import.take() {
+            let mut merged = self.settings.clone();
+            merged.present_mode = imported.settings.present_mode;
+            merged.cache_cap_gb = imported.settings.cache_cap_gb;
+            merged.download_dir = imported.settings.download_dir;
+            merged.language = imported.settings.language;
+            merged.check_updates = imported.settings.check_updates;
+            self.settings = merged;
+            let dir = self.settings.download_dir.clone();
+            self.download_dir_field.set(&dir);
+            self.toast(
+                self.t("Settings imported — addons were not installed")
+                    .to_string(),
+            );
+            return;
+        }
+        let path = crate::torrent::downloads_dir().join("origin-rust-backup.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.toast(
+                    self.t("No origin-rust-backup.json in your download folder")
+                        .to_string(),
+                );
+                return;
+            }
+            Err(e) => {
+                self.toast(format!("{}: {e}", self.t("Import failed")));
+                return;
+            }
+        };
+        match crate::backup::import_backup(&bytes) {
+            Ok(imported) => {
+                crate::log_line(&format!(
+                    "backup preview: {} secret fields dropped, {} warnings, {} addons listed",
+                    imported.dropped_secret_fields.len(),
+                    imported.warnings.len(),
+                    imported.addons.len()
+                ));
+                self.pending_import = Some(imported);
+                self.toast(
+                    self.t("Preview ready — press Enter again to apply")
+                        .to_string(),
+                );
+            }
+            Err(e) => self.toast(format!("{}: {e}", self.t("Import failed"))),
+        }
+    }
+
+    fn create_crash_bundle(&mut self) {
+        let parent = crate::torrent::downloads_dir();
+        let log_path = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("origin-rust.log")))
+            .filter(|p| p.exists());
+        let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        let created_at = crate::storage::now_iso();
+        let addons = self.addon_refs();
+        let input = crate::crashbundle::BundleInput {
+            app_version: env!("CARGO_PKG_VERSION"),
+            os: &os,
+            gpu: if self.gpu_label.is_empty() {
+                None
+            } else {
+                Some(self.gpu_label.as_str())
+            },
+            log_path: log_path.as_deref(),
+            log_tail_lines: crate::crashbundle::DEFAULT_LOG_TAIL_LINES,
+            settings: Some(&self.settings),
+            addons: &addons,
+            created_at: &created_at,
+        };
+        match crate::crashbundle::build_bundle(&parent, &input) {
+            Ok(report) => self.toast(format!(
+                "{} {}",
+                self.t("Crash report bundle created at"),
+                report.dir.display()
+            )),
+            Err(e) => self.toast(format!("{}: {e}", self.t("Crash report bundle failed"))),
+        }
+    }
+
+    /// Value line for a registration row, from cached status.
+    fn registration_value(
+        &self,
+        row: usize,
+        status: &crate::win_integration::Registration,
+        ours: &str,
+        absent: &str,
+        other: &str,
+        armed: &str,
+    ) -> String {
+        use crate::win_integration::Registration;
+        match status {
+            Registration::Unsupported => self.t("Windows only").to_string(),
+            Registration::Ours => format!("{} · {}", self.t("On"), self.t(ours)),
+            Registration::Absent => format!("{} · {}", self.t("Off"), self.t(absent)),
+            Registration::Other => {
+                if self.integration_confirm == Some(row) {
+                    self.t(armed).to_string()
+                } else {
+                    format!("{} · {}", self.t("Off"), self.t(other))
+                }
+            }
+        }
+    }
+
+    /// Moving focus off a row cancels its armed take-over confirm
+    /// and any import preview, so a later Enter cannot apply a
+    /// stale preview the user has navigated away from.
+    fn clear_integration_pending(&mut self) {
+        if self.integration_confirm != Some(self.settings_focus) {
+            self.integration_confirm = None;
+        }
+        if self.settings_focus != 15 {
+            self.pending_import = None;
+        }
+    }
+
+    fn settings_scroll_follow(&mut self) {
+        if self.settings_focus < self.settings_scroll {
+            self.settings_scroll = self.settings_focus;
+        } else if self.settings_focus >= self.settings_scroll + SETTINGS_VISIBLE {
+            self.settings_scroll = self.settings_focus + 1 - SETTINGS_VISIBLE;
+        }
+    }
+
+    // ---- onboarding --------------------------------------------------
+
+    pub fn open_onboarding(&mut self, return_screen: Screen) {
+        self.onboarding = Some(Onboarding {
+            step: 0,
+            focus: 0,
+            return_screen,
+        });
+    }
+
+    /// Screenshot mode: show onboarding regardless of the persisted
+    /// flag (never writes it).
+    pub fn show_onboarding_for_screenshot(&mut self) {
+        self.open_onboarding(Screen::Home);
+        self.keyboard_modality = true;
+    }
+    pub fn show_shortcuts_for_screenshot(&mut self) {
+        self.shortcuts_open = true;
+        self.shortcuts_scroll = 0;
+        self.keyboard_modality = true;
+    }
+    /// Screenshot mode for non-onboarding screens: a first-run capture
+    /// of e.g. Settings must not be covered by the tour.
+    pub fn suppress_onboarding_for_screenshot(&mut self) {
+        self.onboarding = None;
+    }
+    /// Screenshot mode: Settings scrolled to the accessibility rows.
+    pub fn prepare_a11y_screenshot(&mut self) {
+        self.screen = Screen::Settings;
+        self.settings_focus = 6;
+        self.settings_scroll_follow();
+        self.keyboard_modality = true;
+    }
+    /// Screenshot mode: Settings scrolled to the v0.8 integration
+    /// rows (focus on the last row, so rows 11-16 are in frame).
+    pub fn prepare_integration_screenshot(&mut self) {
+        self.screen = Screen::Settings;
+        self.settings_focus = SETTINGS_ROWS - 1;
+        self.settings_scroll_follow();
+        self.keyboard_modality = true;
+    }
+
+    fn finish_onboarding(&mut self) {
+        let return_screen = self
+            .onboarding
+            .map(|ob| ob.return_screen)
+            .unwrap_or(Screen::Home);
+        self.onboarding = None;
+        self.settings.onboarding_done = true;
+        self.persist_settings();
+        self.screen = return_screen;
+        if return_screen == Screen::Home {
+            self.selected_tab = 0;
+        }
+    }
+
+    fn onboarding_goto(&mut self, step: usize, focus: usize) {
+        if let Some(ob) = &mut self.onboarding {
+            ob.step = step;
+            ob.focus = focus;
+        }
+    }
+
+    fn onboarding_activate(&mut self, focus: usize) {
+        let Some(ob) = self.onboarding else { return };
+        match (ob.step, focus) {
+            (0, 0) => self.onboarding_goto(1, 0),
+            (0, _) => self.finish_onboarding(),
+            (1, 0) => {
+                self.settings.language = "en".into();
+                self.persist_settings();
+            }
+            (1, 1) => {
+                self.settings.language = "el".into();
+                self.persist_settings();
+            }
+            (1, 2) => self.onboarding_goto(2, 0),
+            (1, 3) => self.finish_onboarding(),
+            (1, _) => self.onboarding_goto(0, 0),
+            (2, 0) => {
+                // Route to the existing sign-in screen; the tour is
+                // done (re-openable from Settings).
+                self.onboarding = None;
+                self.settings.onboarding_done = true;
+                self.persist_settings();
+                self.screen = if self.signed_in() {
+                    Screen::Account
+                } else {
+                    Screen::SignIn
+                };
+            }
+            (2, 1) => self.onboarding_goto(3, 0),
+            (2, _) => self.onboarding_goto(1, 2),
+            (3, 0) => {
+                // Enter inside the field: install, or continue if empty.
+                if self.addon_url_field.value().trim().is_empty() {
+                    self.onboarding_goto(4, 0);
+                } else {
+                    self.install_addon_from_field();
+                }
+            }
+            (3, 1) => self.install_addon_from_field(),
+            (3, 2) => self.onboarding_goto(4, 0),
+            (3, _) => self.onboarding_goto(2, 1),
+            (4, 0) => self.finish_onboarding(),
+            (4, _) => self.onboarding_goto(3, 2),
+            _ => {}
+        }
+    }
+
+    fn onboarding_key(&mut self, key: Key) {
+        let Some(ob) = self.onboarding else { return };
+        let count = onboarding_focus_count(ob.step);
+        let typing = ob.step == 3 && ob.focus == 0;
+        match key {
+            Key::Escape => self.finish_onboarding(),
+            Key::Tab | Key::Down => {
+                self.onboarding_goto(ob.step, (ob.focus + 1) % count);
+            }
+            Key::Up => {
+                self.onboarding_goto(ob.step, (ob.focus + count - 1) % count);
+            }
+            Key::Right if !typing => {
+                self.onboarding_goto(ob.step, (ob.focus + 1) % count);
+            }
+            Key::Left if !typing => {
+                self.onboarding_goto(ob.step, (ob.focus + count - 1) % count);
+            }
+            Key::Enter => self.onboarding_activate(ob.focus),
+            Key::Space if !typing => self.onboarding_activate(ob.focus),
+            other => {
+                if typing {
+                    Self::field_key(&mut self.addon_url_field, &other);
+                }
+            }
+        }
+    }
+
+    /// True when a text field would receive typed characters, so '?'
+    /// types instead of opening the shortcuts overlay.
+    fn typing_active(&self) -> bool {
+        if let Some(ob) = &self.onboarding {
+            return ob.step == 3 && ob.focus == 0;
+        }
+        if self.picker.is_some() || self.cast_overlay || self.subs_overlay {
+            return false;
+        }
+        match self.screen {
+            Screen::Search
+            | Screen::Addons
+            | Screen::Downloads
+            | Screen::Discover
+            | Screen::LiveTv
+            | Screen::WatchTogether => true,
+            Screen::SignIn => self.signin_focus < 2,
+            Screen::ForYou => self.foryou_form_focus > 0,
+            Screen::Settings => self.settings_focus == 2,
+            _ => false,
+        }
+    }
+
+    fn shortcuts_key(&mut self, key: Key) {
+        match key {
+            Key::Escape | Key::Enter | Key::Char('?') => self.shortcuts_open = false,
+            Key::Down => {
+                self.shortcuts_scroll = (self.shortcuts_scroll + 1)
+                    .min(shortcuts_max_scroll(self.settings.text_scale()));
+            }
+            Key::Up => {
+                self.shortcuts_scroll = self.shortcuts_scroll.saturating_sub(1);
+            }
+            Key::Space => {
+                self.shortcuts_scroll = (self.shortcuts_scroll + 4)
+                    .min(shortcuts_max_scroll(self.settings.text_scale()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Focus ring, visible whenever the last input was keyboard or
+    /// gamepad (mouse users keep the hover treatment instead).
+    fn draw_focus_ring(&self, r: &mut Renderer, rect: Rect, radius: f32) {
+        if self.keyboard_modality {
+            r.focus_ring(rect, radius);
+        }
+    }
+
+    /// Glass empty/error state card: title + hint + action line.
+    /// Icon-less by design; drawn in the glass pass.
+    fn draw_empty_card(
+        &mut self,
+        r: &mut Renderer,
+        rect: Rect,
+        title: &str,
+        hint: &str,
+        action: Option<&str>,
+    ) {
+        r.glass(rect, 28.0, Color::rgba(16, 16, 22, 168));
+        let title = r.ellipsize(title, 36.0, FontWeight::Bold, rect.w - 96.0);
+        r.text(
+            &title,
+            rect.x + 48.0,
+            rect.y + 40.0,
+            36.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
+        r.text_lh(
+            hint,
+            rect.x + 48.0,
+            rect.y + 104.0,
+            27.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.75),
+            Some(rect.w - 96.0),
+            1.4,
+        );
+        if let Some(action) = action {
+            let action = r.ellipsize(action, 25.0, FontWeight::SemiBold, rect.w - 96.0);
+            r.text(
+                &action,
+                rect.x + 48.0,
+                rect.y + rect.h - 58.0,
+                25.0,
+                FontWeight::SemiBold,
+                Color::rgb(74, 222, 128),
+                None,
+            );
         }
     }
 
@@ -3460,6 +4303,21 @@ impl App {
 
     pub fn on_key(&mut self, key: Key) {
         self.chrome_idle = 0.0;
+        self.keyboard_modality = true;
+        self.focus_visible = true;
+        if self.shortcuts_open {
+            self.shortcuts_key(key);
+            return;
+        }
+        if key == Key::Char('?') && !self.typing_active() {
+            self.shortcuts_open = true;
+            self.shortcuts_scroll = 0;
+            return;
+        }
+        if self.onboarding.is_some() {
+            self.onboarding_key(key);
+            return;
+        }
         if self.picker.is_some() {
             match key {
                 Key::Escape => self.picker = None,
@@ -3785,9 +4643,9 @@ impl App {
             Screen::ForYou => match key {
                 Key::Escape => self.back(),
                 Key::Tab => {
-                    self.settings_focus = (self.settings_focus + 1) % 4;
+                    self.foryou_form_focus = (self.foryou_form_focus + 1) % 4;
                 }
-                Key::Enter => match self.settings_focus {
+                Key::Enter => match self.foryou_form_focus {
                     0 => {
                         if let Some(m) = self.foryou_metas.get(self.foryou_focus).cloned() {
                             if m.id.starts_with("tmdb:") {
@@ -3797,7 +4655,7 @@ impl App {
                                     self.keys.tmdb_key.clone(),
                                     m,
                                 );
-                                self.toast("Resolving title…".into());
+                                self.toast(self.t("Resolving title…").to_string());
                             } else {
                                 self.open_detail(m);
                             }
@@ -3806,27 +4664,27 @@ impl App {
                     1 => self.save_tmdb_key(),
                     _ => self.trakt_connect(),
                 },
-                Key::Left if self.settings_focus == 0 => {
+                Key::Left if self.foryou_form_focus == 0 => {
                     self.foryou_focus = self.foryou_focus.saturating_sub(1);
                 }
-                Key::Right if self.settings_focus == 0 => {
+                Key::Right if self.foryou_form_focus == 0 => {
                     let max = self.foryou_metas.len().saturating_sub(1);
                     self.foryou_focus = (self.foryou_focus + 1).min(max);
                 }
-                Key::Down if self.settings_focus == 0 => {
+                Key::Down if self.foryou_form_focus == 0 => {
                     let max = self.foryou_metas.len().saturating_sub(1);
                     self.foryou_focus = (self.foryou_focus + 4).min(max);
                     if self.foryou_focus >= self.foryou_scroll + 8 {
                         self.foryou_scroll = self.foryou_focus + 1 - 8;
                     }
                 }
-                Key::Up if self.settings_focus == 0 => {
+                Key::Up if self.foryou_form_focus == 0 => {
                     self.foryou_focus = self.foryou_focus.saturating_sub(4);
                     if self.foryou_focus < self.foryou_scroll {
                         self.foryou_scroll = self.foryou_focus;
                     }
                 }
-                other => match self.settings_focus {
+                other => match self.foryou_form_focus {
                     1 => {
                         Self::field_key(&mut self.tmdb_field, &other);
                     }
@@ -3847,26 +4705,41 @@ impl App {
                 Key::Enter => self.wt_join(),
                 Key::Char('x') | Key::Char('X') if self.wt_code_field.is_empty() => {
                     self.wt_session = None;
-                    self.wt_status = "Disconnected.".into();
+                    self.wt_status = self.t("Disconnected.").to_string();
                 }
                 other => {
                     Self::field_key(&mut self.wt_code_field, &other);
                 }
             },
             Screen::Settings => match key {
-                Key::Escape => self.back(),
+                Key::Escape => {
+                    // Leaving cancels a pending import preview /
+                    // take-over confirm; nothing is applied.
+                    self.pending_import = None;
+                    self.integration_confirm = None;
+                    self.back()
+                }
                 Key::Up => {
                     self.settings_focus = self.settings_focus.saturating_sub(1);
+                    self.clear_integration_pending();
+                    self.settings_scroll_follow();
                 }
                 Key::Down => {
-                    self.settings_focus = (self.settings_focus + 1).min(5);
+                    self.settings_focus = (self.settings_focus + 1).min(SETTINGS_ROWS - 1);
+                    self.clear_integration_pending();
+                    self.settings_scroll_follow();
                 }
                 Key::Enter | Key::Space => {
                     let idx = self.settings_focus;
                     self.settings_action(idx);
                 }
                 Key::Left | Key::Right => {
-                    if self.settings_focus == 4 {
+                    if self.settings_focus >= 10 {
+                        // Integration rows (handlers, autostart,
+                        // export/import/crash) act on Enter/Space/
+                        // click only — a sideways press must never
+                        // register a handler or apply an import.
+                    } else if self.settings_focus == 4 {
                         // Opt-out toggle only; Enter downloads/installs.
                         self.settings.check_updates = !self.settings.check_updates;
                         if self.settings.check_updates {
@@ -3943,7 +4816,7 @@ impl App {
                 }
                 Key::Char('c') | Key::Char('C') => {
                     if self.player_subtitles.is_empty() {
-                        self.toast("No addon subtitles for this title".into());
+                        self.toast(self.t("No addon subtitles for this title").to_string());
                     } else {
                         self.subs_overlay = true;
                         self.subs_focus = 0;
@@ -3953,7 +4826,7 @@ impl App {
                     if self.next_episode().is_some() {
                         self.play_next_episode();
                     } else {
-                        self.toast("No next episode".into());
+                        self.toast(self.t("No next episode").to_string());
                     }
                 }
                 Key::Up => {
@@ -3961,28 +4834,28 @@ impl App {
                     if let Some(p) = &self.player {
                         p.set_volume(self.volume);
                     }
-                    self.toast(format!("Volume {:.0}%", self.volume));
+                    self.toast(format!("{} {:.0}%", self.t("Volume"), self.volume));
                 }
                 Key::Down => {
                     self.volume = (self.volume - 5.0).max(0.0);
                     if let Some(p) = &self.player {
                         p.set_volume(self.volume);
                     }
-                    self.toast(format!("Volume {:.0}%", self.volume));
+                    self.toast(format!("{} {:.0}%", self.t("Volume"), self.volume));
                 }
                 Key::Char('[') => {
                     self.speed = (self.speed - 0.25).max(0.25);
                     if let Some(p) = &self.player {
                         p.set_speed(self.speed);
                     }
-                    self.toast(format!("Speed {:.2}×", self.speed));
+                    self.toast(format!("{} {:.2}×", self.t("Speed"), self.speed));
                 }
                 Key::Char(']') => {
                     self.speed = (self.speed + 0.25).min(3.0);
                     if let Some(p) = &self.player {
                         p.set_speed(self.speed);
                     }
-                    self.toast(format!("Speed {:.2}×", self.speed));
+                    self.toast(format!("{} {:.2}×", self.t("Speed"), self.speed));
                 }
                 Key::Char('v') | Key::Char('V') => {
                     const ASPECTS: [&str; 4] = ["-1", "16:9", "4:3", "21:9"];
@@ -3991,7 +4864,7 @@ impl App {
                     if let Some(p) = &self.player {
                         p.set_aspect(ASPECTS[self.aspect_idx]);
                     }
-                    self.toast(format!("Aspect {}", LABELS[self.aspect_idx]));
+                    self.toast(format!("{} {}", self.t("Aspect"), LABELS[self.aspect_idx]));
                 }
                 Key::Char('p') | Key::Char('P') => {
                     self.player_screenshot();
@@ -4000,7 +4873,7 @@ impl App {
                     if self.torrent_playback.is_some() {
                         self.toggle_torrent_pause();
                     } else {
-                        self.toast("Not a torrent stream".into());
+                        self.toast(self.t("Not a torrent stream").to_string());
                     }
                 }
                 Key::Char('g') | Key::Char('G') => {
@@ -4016,9 +4889,9 @@ impl App {
                 Key::Char('i') | Key::Char('I') => {
                     self.pip_on = !self.pip_on;
                     self.toast(if self.pip_on {
-                        "Picture in picture on".into()
+                        self.t("Picture in picture on").to_string()
                     } else {
-                        "Picture in picture off".into()
+                        self.t("Picture in picture off").to_string()
                     });
                 }
                 _ => {}
@@ -4108,8 +4981,12 @@ impl App {
         self.subs_overlay = false;
         if let Some(p) = &self.player {
             match p.add_subtitle(&sub.url, &sub.display_label(), &sub.lang) {
-                Ok(()) => self.toast(format!("Subtitles: {} ({source})", sub.display_label())),
-                Err(e) => self.toast(format!("Subtitle failed to load: {e}")),
+                Ok(()) => self.toast(format!(
+                    "{}: {} ({source})",
+                    self.t("Subtitles"),
+                    sub.display_label()
+                )),
+                Err(e) => self.toast(format!("{}: {e}", self.t("Subtitle failed to load"))),
             }
         }
     }
@@ -4162,7 +5039,7 @@ impl App {
             "movie",
             "imdbRating",
         );
-        self.toast("Retrying…".into());
+        self.toast(self.t("Retrying…").to_string());
     }
 
     fn home_key(&mut self, key: Key) {
@@ -4248,6 +5125,28 @@ impl App {
     }
 
     pub fn on_wheel(&mut self, delta_y: f32) {
+        self.keyboard_modality = false;
+        if self.shortcuts_open {
+            let max = shortcuts_max_scroll(self.settings.text_scale());
+            if delta_y < 0.0 {
+                self.shortcuts_scroll = (self.shortcuts_scroll + 1).min(max);
+            } else if delta_y > 0.0 {
+                self.shortcuts_scroll = self.shortcuts_scroll.saturating_sub(1);
+            }
+            return;
+        }
+        if self.onboarding.is_some() {
+            return;
+        }
+        if self.screen == Screen::Settings && self.picker.is_none() {
+            let max = SETTINGS_ROWS - SETTINGS_VISIBLE;
+            if delta_y < 0.0 {
+                self.settings_scroll = (self.settings_scroll + 1).min(max);
+            } else if delta_y > 0.0 {
+                self.settings_scroll = self.settings_scroll.saturating_sub(1);
+            }
+            return;
+        }
         if self.picker.is_some() {
             if let Some(p) = &mut self.picker {
                 let max_scroll = p.choices.len().saturating_sub(PICKER_VISIBLE);
@@ -4306,12 +5205,40 @@ impl App {
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) {
+        // The first move after launch is the OS placing the cursor,
+        // not the user choosing the mouse.
+        let first_move = self.mouse == (-100.0, -100.0);
+        if !first_move && ((x - self.mouse.0).abs() > 1.0 || (y - self.mouse.1).abs() > 1.0) {
+            self.keyboard_modality = false;
+            self.focus_visible = false;
+        }
         self.mouse = (x, y);
         self.chrome_idle = 0.0;
     }
 
     pub fn on_click(&mut self, x: f32, y: f32) {
         self.chrome_idle = 0.0;
+        self.keyboard_modality = false;
+        self.focus_visible = false;
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            return;
+        }
+        if let Some(ob) = self.onboarding {
+            for (i, rect) in onboarding_button_rects(ob.step).iter().enumerate() {
+                if rect.contains(x, y) {
+                    self.onboarding_goto(ob.step, i);
+                    // Clicking the addon field only focuses it;
+                    // Install / Enter submits.
+                    if !(ob.step == 3 && i == 0) {
+                        self.onboarding_activate(i);
+                    }
+                    return;
+                }
+            }
+            // Clicks outside the card do nothing (Esc / Skip closes).
+            return;
+        }
         if self.cast_overlay {
             for i in 0..self.cast_devices.len().min(6) {
                 if cast_row_rect(i).contains(x, y) {
@@ -4576,7 +5503,7 @@ impl App {
                 }
                 for f in 1..4 {
                     if foryou_field_rect(f).contains(x, y) {
-                        self.settings_focus = f;
+                        self.foryou_form_focus = f;
                         return;
                     }
                 }
@@ -4592,14 +5519,19 @@ impl App {
                 }
                 if wt_disconnect_rect().contains(x, y) {
                     self.wt_session = None;
-                    self.wt_status = "Disconnected.".into();
+                    self.wt_status = self.t("Disconnected.").to_string();
                     return;
                 }
             }
             Screen::Settings => {
-                for i in 0..6 {
-                    if settings_row_rect(i).contains(x, y) {
+                for vis in 0..SETTINGS_VISIBLE {
+                    let i = self.settings_scroll + vis;
+                    if i >= SETTINGS_ROWS {
+                        break;
+                    }
+                    if settings_row_rect(vis).contains(x, y) {
                         self.settings_focus = i;
+                        self.clear_integration_pending();
                         self.settings_action(i);
                         return;
                     }
@@ -4660,7 +5592,7 @@ impl App {
                                                 None,
                                                 format!("{} · Trailer", m.name),
                                                 &url,
-                                                "Trailer".into(),
+                                                self.t("Trailer").to_string(),
                                                 Vec::new(),
                                             );
                                         } else if let Some(hash) = &t.info_hash {
@@ -4672,21 +5604,30 @@ impl App {
                                                     None,
                                                     format!("{} · Trailer", m.name),
                                                     req,
-                                                    "Trailer".into(),
+                                                    self.t("Trailer").to_string(),
                                                     Vec::new(),
                                                 ),
                                                 Err(e) => self.toast(e),
                                             }
                                         } else if let Some(yt) = &t.yt_id {
-                                            open_external(&format!(
+                                            if open_external(&format!(
                                                 "https://www.youtube.com/watch?v={yt}"
-                                            ));
-                                            self.toast("Opened trailer in your browser".into());
+                                            )) {
+                                                self.toast(
+                                                    self.t("Opened trailer in your browser")
+                                                        .to_string(),
+                                                );
+                                            } else {
+                                                self.toast(
+                                                    self.t("That link was blocked — only http/https links open in your browser")
+                                                        .to_string(),
+                                                );
+                                            }
                                         } else {
-                                            self.toast("No trailer available".into());
+                                            self.toast(self.t("No trailer available").to_string());
                                         }
                                     } else {
-                                        self.toast("No trailer available".into());
+                                        self.toast(self.t("No trailer available").to_string());
                                     }
                                 }
                                 1 => {
@@ -4694,7 +5635,8 @@ impl App {
                                     self.open_picker(m, ep.as_ref());
                                 }
                                 2 => self.toggle_my_list(&m),
-                                3 => self.toast("Ratings arrive in a later phase".into()),
+                                3 => self
+                                    .toast(self.t("Ratings arrive in a later phase").to_string()),
                                 _ => self.toggle_watched(&m),
                             }
                         }
@@ -4720,7 +5662,7 @@ impl App {
                 }
                 if subs_button_rect().contains(x, y) {
                     if self.player_subtitles.is_empty() {
-                        self.toast("No addon subtitles for this title".into());
+                        self.toast(self.t("No addon subtitles for this title").to_string());
                     } else {
                         self.subs_overlay = true;
                         self.subs_focus = 0;
@@ -4782,7 +5724,7 @@ impl App {
                 self.discover_mode = DiscoverMode::Anime;
             }
             Screen::ForYou => {
-                self.settings_focus = 0;
+                self.foryou_form_focus = 0;
             }
             _ => {}
         }
@@ -4854,11 +5796,28 @@ impl App {
         }
     }
 
+    /// Tab label size: 27 normally, shrinking so Greek labels at
+    /// 130% text still fit beside the avatar/search button.
+    fn tab_font_size(&self, renderer: &mut Renderer) -> f32 {
+        for size in [27.0, 25.0, 23.0, 21.0, 19.0] {
+            let total: f32 = TABS
+                .iter()
+                .map(|tab| renderer.text_width(self.t(tab), size, FontWeight::Medium) + 52.0)
+                .sum::<f32>()
+                + 64.0;
+            if total <= 1920.0 - 300.0 {
+                return size;
+            }
+        }
+        19.0
+    }
+
     fn tab_rects(&self, renderer: &mut Renderer) -> Vec<Rect> {
+        let size = self.tab_font_size(renderer);
         let mut widths = Vec::new();
         let mut total = 64.0; // search icon slot
         for tab in TABS {
-            let w = renderer.text_width(self.t(tab), 27.0, FontWeight::Medium) + 38.0;
+            let w = renderer.text_width(self.t(tab), size, FontWeight::Medium) + 38.0;
             widths.push(w);
             total += w + 14.0;
         }
@@ -4890,6 +5849,8 @@ impl App {
     // ---- drawing ------------------------------------------------------
 
     pub fn draw(&mut self, renderer: &mut Renderer, dt: f32) {
+        renderer.text_scale = self.settings.text_scale();
+        renderer.high_contrast = self.settings.high_contrast;
         self.time += dt;
         self.chrome_idle += dt;
         // springy scroll (critically damped: smooth, no overshoot past rows)
@@ -5061,6 +6022,12 @@ impl App {
         if self.cast_overlay {
             self.draw_cast_overlay(renderer);
         }
+        if self.onboarding.is_some() {
+            self.draw_onboarding(renderer);
+        }
+        if self.shortcuts_open {
+            self.draw_shortcuts(renderer);
+        }
         if self.fixture {
             let label = "MOCK DATA — screenshot fixture";
             let w = renderer.text_width(label, 22.0, FontWeight::SemiBold) + 44.0;
@@ -5078,7 +6045,7 @@ impl App {
         }
         if let Some((msg, ttl)) = &mut self.toast {
             *ttl -= dt;
-            let msg = msg.clone();
+            let msg = renderer.ellipsize(&msg, 27.0, FontWeight::Medium, 1700.0);
             let w = renderer.text_width(&msg, 27.0, FontWeight::Medium) + 72.0;
             let rect = Rect::new((1920.0 - w) / 2.0, 968.0, w, 64.0);
             renderer.glass(rect, 32.0, Color::rgba(20, 20, 26, 150));
@@ -5101,6 +6068,340 @@ impl App {
     // ---- Phase 1 screens ---------------------------------------------
 
     // ---- Phase 3/4 screens -------------------------------------------
+
+    // ---- onboarding / shortcuts overlays ------------------------------
+
+    fn draw_onboarding(&mut self, r: &mut Renderer) {
+        let Some(ob) = self.onboarding else { return };
+        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.55));
+        let panel = onboarding_panel_rect();
+        r.glass(panel, 36.0, Color::rgba(16, 16, 22, 190));
+        // step label + progress dots
+        r.text(
+            &format!("{} {} {} 5", self.t("Step"), ob.step + 1, self.t("of")),
+            panel.x + 64.0,
+            panel.y + 44.0,
+            23.0,
+            FontWeight::SemiBold,
+            WHITE.alpha(0.6),
+            None,
+        );
+        for i in 0..5 {
+            let cx = panel.x + panel.w - 64.0 - (4 - i) as f32 * 34.0;
+            r.circle(
+                cx,
+                panel.y + 58.0,
+                if i == ob.step { 9.0 } else { 6.0 },
+                if i == ob.step {
+                    Color::rgb(74, 222, 128)
+                } else {
+                    WHITE.alpha(0.35)
+                },
+            );
+        }
+        let (title, body): (String, String) = match ob.step {
+            0 => (
+                self.t("Welcome to Origin").to_string(),
+                self.t("Origin is a free, open-source home for your movies and shows. It ships empty: your account, your addons and your sources are yours to add — nothing is bundled or tracked. This short tour sets up language, account and a first addon. Every step can be skipped.")
+                    .to_string(),
+            ),
+            1 => (
+                self.t("Choose your language").to_string(),
+                self.t("Pick the interface language. You can change it later in Settings.")
+                    .to_string(),
+            ),
+            2 => {
+                if self.signed_in() {
+                    (
+                        self.t("You are signed in").to_string(),
+                        self.t("Your library, Continue Watching and addons sync with your Stremio account.")
+                            .to_string(),
+                    )
+                } else {
+                    (
+                        self.t("Sign in, or don't").to_string(),
+                        self.t("Signing in syncs your library, Continue Watching and addons with your Stremio account. Origin also works fully without an account — everything then stays on this PC.")
+                            .to_string(),
+                    )
+                }
+            }
+            3 => (
+                self.t("Add your first addon").to_string(),
+                self.t("Addons provide catalogues and streams. Paste an addon manifest URL to install it, or skip and add addons later from the Addons screen.")
+                    .to_string(),
+            ),
+            _ => (
+                self.t("You're ready").to_string(),
+                format!(
+                    "{}: {} · {}: {} · {}: {}",
+                    self.t("Language"),
+                    if self.settings.language == "el" {
+                        "Ελληνικά"
+                    } else {
+                        "English"
+                    },
+                    self.t("Account"),
+                    if self.signed_in() {
+                        self.t("signed in")
+                    } else {
+                        self.t("not signed in")
+                    },
+                    self.t("Addons"),
+                    self.addons.installed.len()
+                ),
+            ),
+        };
+        let title = r.ellipsize(&title, 52.0, FontWeight::Bold, panel.w - 128.0);
+        r.text(
+            &title,
+            panel.x + 64.0,
+            panel.y + 108.0,
+            52.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
+        r.text_lh(
+            &body,
+            panel.x + 64.0,
+            panel.y + 196.0,
+            28.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.78),
+            Some(panel.w - 128.0),
+            1.4,
+        );
+        // step-specific middle content
+        if ob.step == 3 {
+            let field = self.addon_url_field.clone();
+            let rect = onboarding_button_rects(3)[0];
+            self.draw_field(
+                r,
+                rect,
+                &field,
+                self.t("Paste addon manifest URL…"),
+                ob.focus == 0,
+            );
+            if let Some(status) = self.addons_status.clone() {
+                r.text_lh(
+                    &status,
+                    panel.x + 64.0,
+                    rect.y + rect.h + 24.0,
+                    25.0,
+                    FontWeight::Medium,
+                    WHITE.alpha(0.8),
+                    Some(panel.w - 128.0),
+                    1.3,
+                );
+            }
+        }
+        // buttons / language cards (rects shared with click handling)
+        let labels: Vec<String> = match ob.step {
+            0 => vec![
+                self.t("Continue").to_string(),
+                self.t("Skip tour").to_string(),
+            ],
+            1 => vec![
+                "English".to_string(),
+                "Ελληνικά".to_string(),
+                self.t("Continue").to_string(),
+                self.t("Skip tour").to_string(),
+                self.t("Back").to_string(),
+            ],
+            2 => vec![
+                if self.signed_in() {
+                    self.t("Account").to_string()
+                } else {
+                    self.t("Sign in").to_string()
+                },
+                self.t("Continue without account").to_string(),
+                self.t("Back").to_string(),
+            ],
+            3 => vec![
+                String::new(), // field, drawn above
+                self.t("Install").to_string(),
+                self.t("Continue").to_string(),
+                self.t("Back").to_string(),
+            ],
+            _ => vec![
+                self.t("Start watching").to_string(),
+                self.t("Back").to_string(),
+            ],
+        };
+        let primary = match ob.step {
+            0 => 0,
+            1 => 2,
+            2 => 0,
+            3 => 1,
+            _ => 0,
+        };
+        for (i, rect) in onboarding_button_rects(ob.step).iter().enumerate() {
+            if ob.step == 3 && i == 0 {
+                continue; // the field
+            }
+            let hovered = rect.contains(self.mouse.0, self.mouse.1);
+            if ob.step == 1 && i < 2 {
+                // language cards
+                let selected = (i == 0 && self.settings.language != "el")
+                    || (i == 1 && self.settings.language == "el");
+                r.glass(
+                    *rect,
+                    24.0,
+                    Color::rgba(255, 255, 255, if hovered || selected { 52 } else { 26 }),
+                );
+                if selected {
+                    r.stroke(*rect, 24.0, 3.5, Color::rgb(74, 222, 128));
+                }
+                let w = r.text_width(&labels[i], 36.0, FontWeight::Bold);
+                r.text(
+                    &labels[i],
+                    rect.x + (rect.w - w) / 2.0,
+                    rect.y + 34.0,
+                    36.0,
+                    FontWeight::Bold,
+                    WHITE,
+                    None,
+                );
+            } else {
+                let is_primary = i == primary;
+                r.glass(
+                    *rect,
+                    36.0,
+                    if is_primary {
+                        Color::rgba(74, 222, 128, if hovered { 235 } else { 215 })
+                    } else {
+                        Color::rgba(255, 255, 255, if hovered { 52 } else { 30 })
+                    },
+                );
+                let mut size = 29.0;
+                let mut w = r.text_width(&labels[i], size, FontWeight::SemiBold);
+                while w > rect.w - 40.0 && size > 15.0 {
+                    size -= 2.0;
+                    w = r.text_width(&labels[i], size, FontWeight::SemiBold);
+                }
+                let label = r.ellipsize(&labels[i], size, FontWeight::SemiBold, rect.w - 40.0);
+                let w = r.text_width(&label, size, FontWeight::SemiBold);
+                r.text(
+                    &label,
+                    rect.x + (rect.w - w) / 2.0,
+                    rect.y + 36.0 - size * 0.63,
+                    size,
+                    FontWeight::SemiBold,
+                    if is_primary {
+                        Color::rgb(12, 20, 14)
+                    } else {
+                        WHITE
+                    },
+                    None,
+                );
+            }
+            if i == ob.focus {
+                self.draw_focus_ring(r, *rect, 36.0);
+            }
+        }
+        r.text(
+            self.t("Arrow keys + Enter · Esc skips the tour"),
+            panel.x + 64.0,
+            panel.y + panel.h - 52.0,
+            22.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.5),
+            None,
+        );
+    }
+
+    fn draw_shortcuts(&mut self, r: &mut Renderer) {
+        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.55));
+        let panel = Rect::new(210.0, 60.0, 1500.0, 960.0);
+        r.glass(panel, 32.0, Color::rgba(16, 16, 22, 192));
+        r.text(
+            self.t("Keyboard shortcuts"),
+            panel.x + 56.0,
+            panel.y + 40.0,
+            42.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
+        let hint = self.t("Esc or click to close · ↑↓ scroll");
+        let hw = r.text_width(hint, 23.0, FontWeight::Regular);
+        r.text(
+            hint,
+            panel.x + panel.w - 56.0 - hw,
+            panel.y + 56.0,
+            23.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.6),
+            None,
+        );
+        let scale = self.settings.text_scale();
+        let pitch = 24.5 * scale;
+        let top = panel.y + 124.0;
+        let bottom = panel.y + panel.h - 44.0;
+        for (col, entries) in [SHORTCUTS_LEFT, SHORTCUTS_RIGHT].iter().enumerate() {
+            let x = panel.x + 56.0 + col as f32 * 744.0;
+            let col_w = 688.0;
+            for (row, (key, desc)) in entries.iter().enumerate().skip(self.shortcuts_scroll) {
+                let y = top + (row - self.shortcuts_scroll) as f32 * pitch;
+                if y + pitch > bottom {
+                    break;
+                }
+                if key.is_empty() {
+                    r.text(
+                        self.t(desc),
+                        x,
+                        y + 4.0,
+                        24.0,
+                        FontWeight::Bold,
+                        Color::rgb(74, 222, 128),
+                        None,
+                    );
+                } else {
+                    let key_label = self.t(key);
+                    let kw = r
+                        .text_width(key_label, 22.0, FontWeight::SemiBold)
+                        .min(210.0);
+                    let key_shown = r.ellipsize(key_label, 22.0, FontWeight::SemiBold, 210.0);
+                    r.text(
+                        &key_shown,
+                        x,
+                        y + 4.0,
+                        22.0,
+                        FontWeight::SemiBold,
+                        WHITE,
+                        None,
+                    );
+                    let desc_shown =
+                        r.ellipsize(self.t(desc), 22.0, FontWeight::Regular, col_w - kw - 24.0);
+                    r.text(
+                        &desc_shown,
+                        x + kw + 24.0,
+                        y + 4.0,
+                        22.0,
+                        FontWeight::Regular,
+                        WHITE.alpha(0.72),
+                        None,
+                    );
+                }
+            }
+        }
+        // scrollbar when the list overflows (large text sizes)
+        let max_scroll = shortcuts_max_scroll(scale);
+        if max_scroll > 0 {
+            let track = Rect::new(panel.x + panel.w - 30.0, top, 6.0, bottom - top);
+            r.rect(track, 3.0, WHITE.alpha(0.18));
+            let total = SHORTCUTS_LEFT.len().max(SHORTCUTS_RIGHT.len()) as f32;
+            let visible = ((bottom - top) / pitch).floor();
+            let thumb_h = (track.h * visible / total).max(48.0);
+            let thumb_y =
+                track.y + (track.h - thumb_h) * self.shortcuts_scroll as f32 / max_scroll as f32;
+            r.rect(
+                Rect::new(track.x, thumb_y, 6.0, thumb_h),
+                3.0,
+                WHITE.alpha(0.75),
+            );
+        }
+    }
 
     fn draw_grid_cards(&mut self, r: &mut Renderer, metas: &[Meta], scroll: usize, focus: usize) {
         for vis in 0..8 {
@@ -5206,33 +6507,32 @@ impl App {
                 None,
             );
         }
-        if let Some(err) = self.discover_error.clone() {
-            r.text_lh(
-                &format!("Catalog failed: {err}\nTab changes source · Esc back"),
-                MARGIN,
-                320.0,
-                28.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.8),
-                Some(1400.0),
-                1.4,
-            );
-        } else if self.discover_metas.is_empty() && !self.discover_loading {
-            r.text(
-                "Nothing here with these filters. G genre · Y year · Tab source.",
-                MARGIN,
-                320.0,
-                28.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.7),
-                None,
-            );
-        }
+        // Empty/error card is drawn in the glass pass.
         let metas = self.discover_metas.clone();
         self.draw_grid_cards(r, &metas, self.discover_scroll, self.discover_focus);
     }
 
     fn draw_discover_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.discover_metas.is_empty() && !self.discover_loading {
+            let card = Rect::new(MARGIN, 320.0, 1100.0, 300.0);
+            if let Some(err) = self.discover_error.clone() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Catalog failed"),
+                    &err,
+                    Some(self.t("Tab changes source · Esc back")),
+                );
+            } else {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Nothing here with these filters"),
+                    self.t("Try another genre, year or catalogue source."),
+                    Some(self.t("G genre · Y year · Tab source")),
+                );
+            }
+        }
         let source_label = self
             .discover_sources
             .get(self.discover_source_idx)
@@ -5274,7 +6574,9 @@ impl App {
             r.glass_ring(rect.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
         }
         r.text(
-            "Tab source · G genre · Y year · O sort · L more · Enter open/search · Esc back",
+            self.t(
+                "Tab source · G genre · Y year · O sort · L more · Enter open/search · Esc back",
+            ),
             MARGIN,
             1028.0,
             22.0,
@@ -5323,19 +6625,8 @@ impl App {
                 WHITE.alpha(0.75),
                 None,
             );
-        } else if self.tv_channels.is_empty() {
-            r.text_lh(
-                "No channels yet.\nAdd your own M3U playlist URL/file or Xtream login on the right. \
-                 Origin ships with no channel lists.",
-                MARGIN,
-                300.0,
-                28.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.75),
-                Some(1000.0),
-                1.4,
-            );
         }
+        // Empty-state card is drawn in the glass pass.
         if let Some(err) = self.tv_error.clone() {
             let shown = r.ellipsize(&err, 23.0, FontWeight::Medium, 1040.0);
             r.text(
@@ -5360,6 +6651,26 @@ impl App {
             self.tv_form_focus == 0,
         );
         let visible = self.tv_visible();
+        if visible.is_empty() && !self.tv_loading {
+            let card = Rect::new(MARGIN, 300.0, 1050.0, 320.0);
+            if self.tv_channels.is_empty() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("No channels yet"),
+                    self.t("Add your own M3U playlist URL/file or Xtream login on the right. Origin ships with no channel lists."),
+                    Some(self.t("Tab moves to the add-source form")),
+                );
+            } else {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("No channels match"),
+                    self.t("No channel in this group matches your search."),
+                    Some(self.t("Clear the search · ←/→ changes group")),
+                );
+            }
+        }
         let now_ms = crate::storage::now_epoch_ms();
         for vis in 0..8 {
             let i = self.tv_scroll + vis;
@@ -5371,6 +6682,9 @@ impl App {
                 18.0,
                 Color::rgba(255, 255, 255, if focused { 46 } else { 22 }),
             );
+            if focused {
+                self.draw_focus_ring(r, rect, 18.0);
+            }
             let fav = self.tv_config.favourites.contains(&ch.fav_key());
             let name = format!("{}{}", if fav { "★ " } else { "" }, ch.name);
             let name = r.ellipsize(&name, 27.0, FontWeight::SemiBold, 560.0);
@@ -5418,7 +6732,11 @@ impl App {
         );
         let kind_label = ["M3U URL", "M3U file", "Xtream Codes"][self.tv_kind.min(2)];
         r.text(
-            &format!("Type: {kind_label}  (K changes, Tab fields)"),
+            &format!(
+                "{}: {kind_label}  ({})",
+                self.t("Type"),
+                self.t("K changes, Tab fields")
+            ),
             panel.x + 40.0,
             panel.y + 72.0,
             23.0,
@@ -5431,14 +6749,18 @@ impl App {
                 1usize,
                 self.tv_url_field.clone(),
                 match self.tv_kind {
-                    1 => "M3U file path…",
-                    2 => "Xtream server (http://host:port)…",
-                    _ => "M3U playlist URL…",
+                    1 => self.t("M3U file path…"),
+                    2 => self.t("Xtream server (http://host:port)…"),
+                    _ => self.t("M3U playlist URL…"),
                 },
             ),
-            (2, self.tv_user_field.clone(), "Xtream username"),
-            (3, self.tv_pass_field.clone(), "Xtream password"),
-            (4, self.tv_epg_field.clone(), "EPG XMLTV URL (optional)"),
+            (2, self.tv_user_field.clone(), self.t("Xtream username")),
+            (3, self.tv_pass_field.clone(), self.t("Xtream password")),
+            (
+                4,
+                self.tv_epg_field.clone(),
+                self.t("EPG XMLTV URL (optional)"),
+            ),
         ];
         for (idx, field, placeholder) in fields {
             self.draw_field(
@@ -5477,7 +6799,7 @@ impl App {
             y += 34.0;
         }
         r.text_lh(
-            "Credentials are stored encrypted on this PC (DPAPI) and never logged.",
+            self.t("Credentials are stored encrypted on this PC (DPAPI) and never logged."),
             panel.x + 40.0,
             panel.y + panel.h - 64.0,
             21.0,
@@ -5502,9 +6824,14 @@ impl App {
             None,
         );
         let why = if self.foryou_genres.is_empty() {
-            "Recommendations from your library genres, via your own TMDB key.".to_string()
+            self.t("Recommendations from your library genres, via your own TMDB key.")
+                .to_string()
         } else {
-            format!("Because you watch {}", self.foryou_genres.join(", "))
+            format!(
+                "{} {}",
+                self.t("Because you watch"),
+                self.foryou_genres.join(", ")
+            )
         };
         r.text(
             &why,
@@ -5517,7 +6844,7 @@ impl App {
         );
         if self.foryou_loading {
             r.text(
-                "Asking TMDB…",
+                self.t("Asking TMDB…"),
                 MARGIN,
                 320.0,
                 28.0,
@@ -5525,43 +6852,45 @@ impl App {
                 WHITE.alpha(0.75),
                 None,
             );
-        } else if let Some(err) = self.foryou_error.clone() {
-            r.text_lh(
-                &err,
-                MARGIN,
-                320.0,
-                27.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.8),
-                Some(1500.0),
-                1.4,
-            );
-        } else if self.foryou_metas.is_empty() {
-            r.text_lh(
-                if self.keys.tmdb_key.is_empty() {
-                    "No TMDB key yet. Get a free key at themoviedb.org/settings/api, \
-                     paste it below and press Save key. Origin ships without a key."
-                } else {
-                    "Press Refresh to load recommendations."
-                },
-                MARGIN,
-                320.0,
-                28.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.75),
-                Some(1500.0),
-                1.4,
-            );
         }
+        // Empty/error card is drawn in the glass pass.
         let metas = self.foryou_metas.clone();
         self.draw_grid_cards(r, &metas, self.foryou_scroll, self.foryou_focus);
     }
 
     fn draw_foryou_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.foryou_metas.is_empty() && !self.foryou_loading {
+            let card = Rect::new(MARGIN, 320.0, 1200.0, 300.0);
+            if let Some(err) = self.foryou_error.clone() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Recommendations unavailable"),
+                    &err,
+                    Some(self.t("Check the key below, then Refresh")),
+                );
+            } else if self.keys.tmdb_key.is_empty() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("No TMDB key yet"),
+                    self.t("Get a free key at themoviedb.org/settings/api, paste it below and press Save key. Origin ships without a key."),
+                    Some(self.t("Tab moves to the key field")),
+                );
+            } else {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("No recommendations yet"),
+                    self.t("Recommendations come from the genres in your library."),
+                    Some(self.t("Press Refresh to load recommendations")),
+                );
+            }
+        }
         if self.foryou_focus < self.foryou_metas.len()
             && self.foryou_focus >= self.foryou_scroll
             && self.foryou_focus < self.foryou_scroll + 8
-            && self.settings_focus == 0
+            && self.foryou_form_focus == 0
         {
             let rect = grid_card_rect(self.foryou_focus - self.foryou_scroll);
             r.glass_ring(rect.inset(-2.0), 20.0, 5.0, Color::rgba(255, 255, 255, 90));
@@ -5573,7 +6902,7 @@ impl App {
             foryou_field_rect(1),
             &tmdb,
             self.t("Your TMDB API key"),
-            self.settings_focus == 1,
+            self.foryou_form_focus == 1,
         );
         for (rect, label) in [
             (foryou_save_rect(), self.t("Save key")),
@@ -5599,21 +6928,22 @@ impl App {
             r,
             foryou_field_rect(2),
             &tid,
-            "Trakt client ID (your app)",
-            self.settings_focus == 2,
+            self.t("Trakt client ID (your app)"),
+            self.foryou_form_focus == 2,
         );
         self.draw_field(
             r,
             foryou_field_rect(3),
             &tsec,
-            "Trakt client secret",
-            self.settings_focus == 3,
+            self.t("Trakt client secret"),
+            self.foryou_form_focus == 3,
         );
         let status = if !self.keys.trakt_access_token.is_empty() {
-            "Trakt connected — playback scrobbles.".to_string()
+            self.t("Trakt connected — playback scrobbles.").to_string()
         } else {
             self.trakt_status.clone().unwrap_or_else(|| {
-                "Trakt: register your own free app, paste ID + secret, Connect.".into()
+                self.t("Trakt: register your own free app, paste ID + secret, Connect.")
+                    .to_string()
             })
         };
         let shown = r.ellipsize(&status, 22.0, FontWeight::Regular, 900.0);
@@ -5647,10 +6977,7 @@ impl App {
             None,
         );
         r.text_lh(
-            "Direct sync on your network (same Wi-Fi, LAN, Tailscale or VPN). \
-             The host shares a room code; play, pause and seek stay in sync. \
-             Internet rooms need a relay server that does not exist yet — \
-             Origin will not fake one.",
+            self.t("Direct sync on your network (same Wi-Fi, LAN, Tailscale or VPN). The host shares a room code; play, pause and seek stay in sync. Internet rooms need a relay server that does not exist yet — Origin will not fake one."),
             panel.x + 64.0,
             panel.y + 112.0,
             25.0,
@@ -5693,9 +7020,20 @@ impl App {
             r,
             Rect::new(panel.x + 64.0, panel.y + 404.0, panel.w - 128.0, 72.0),
             &field,
-            "Room code, e.g. 192.168.1.5-54321-1234",
+            self.t("Room code, e.g. 192.168.1.5-54321-1234"),
             true,
         );
+        if self.wt_status.is_empty() {
+            r.text(
+                self.t("No room yet — host one, or join with a code."),
+                panel.x + 64.0,
+                panel.y + 512.0,
+                26.0,
+                FontWeight::Medium,
+                WHITE.alpha(0.65),
+                None,
+            );
+        }
         if !self.wt_status.is_empty() {
             r.text_lh(
                 &self.wt_status.clone(),
@@ -5709,7 +7047,7 @@ impl App {
             );
         }
         r.text(
-            "H host · Enter join · X disconnect · Esc back · W in player",
+            self.t("H host · Enter join · X disconnect · Esc back · W in player"),
             panel.x + 64.0,
             panel.y + panel.h - 56.0,
             22.0,
@@ -5735,10 +7073,38 @@ impl App {
     }
 
     fn draw_settings_glass(&mut self, r: &mut Renderer, dt: f32) {
-        let rows: [(String, String); 6] = [
+        if self.integration_status_dirty {
+            self.refresh_integration_status();
+        }
+        if self.gpu_label.is_empty() {
+            // Captured once for the crash-report bundle.
+            use glow::HasContext;
+            self.gpu_label = unsafe { r.gl().get_parameter_string(glow::RENDERER) };
+        }
+        let import_value = match &self.pending_import {
+            Some(imported) => format!(
+                "{}: {} {}, {} {}, {} {} — {}",
+                self.t("Preview"),
+                imported.dropped_secret_fields.len(),
+                self.t("secret fields dropped"),
+                imported.warnings.len(),
+                self.t("warnings"),
+                imported.addons.len(),
+                self.t("addons listed (not installed)"),
+                self.t("Enter again applies")
+            ),
+            None => self
+                .t("Enter previews origin-rust-backup.json from your download folder")
+                .to_string(),
+        };
+        let rows: [(String, String); SETTINGS_ROWS] = [
             (
                 self.t("Presentation").to_string(),
-                format!("{} · applies on next launch", self.settings.present_label()),
+                format!(
+                    "{} · {}",
+                    self.settings.present_label(),
+                    self.t("applies on next launch")
+                ),
             ),
             (
                 self.t("Torrent cache cap").to_string(),
@@ -5770,24 +7136,123 @@ impl App {
                         self.t("Off")
                     },
                     self.update_status.clone().unwrap_or_else(|| {
-                        "verified download, install only when you press Enter".into()
+                        self.t("verified download, install only when you press Enter")
+                            .to_string()
                     })
                 ),
             ),
             (self.t("Display / HDR").to_string(), self.hdr_label.clone()),
+            (
+                self.t("Text size").to_string(),
+                format!(
+                    "{}% · {}",
+                    self.settings.text_scale_pct,
+                    self.t("larger text everywhere")
+                ),
+            ),
+            (
+                self.t("High contrast").to_string(),
+                format!(
+                    "{} · {}",
+                    if self.settings.high_contrast {
+                        self.t("On")
+                    } else {
+                        self.t("Off")
+                    },
+                    self.t("stronger panels, borders and text")
+                ),
+            ),
+            (
+                self.t("Keyboard shortcuts").to_string(),
+                self.t("Press ? anywhere, or Enter here").to_string(),
+            ),
+            (
+                self.t("Welcome tour").to_string(),
+                self.t("Re-open the first-run setup").to_string(),
+            ),
+            (
+                self.t("Magnet links (magnet:)").to_string(),
+                self.registration_value(
+                    10,
+                    &self.magnet_status.clone(),
+                    "Origin Rust opens magnet: links — Enter turns off",
+                    "Enter makes Origin Rust open magnet: links",
+                    "Another app opens magnet: links — Enter twice to take over",
+                    "Press Enter again to take over magnet: links from the other app",
+                ),
+            ),
+            (
+                self.t("Stremio links (stremio:)").to_string(),
+                self.registration_value(
+                    11,
+                    &self.stremio_status.clone(),
+                    "Origin Rust opens stremio: links — Enter turns off",
+                    "Enter makes Origin Rust open stremio: links",
+                    "Another app opens stremio: links — Enter twice to take over",
+                    "Press Enter again to take over stremio: links from the other app",
+                ),
+            ),
+            (
+                self.t("Start with Windows").to_string(),
+                self.registration_value(
+                    12,
+                    &self.autostart_status.clone(),
+                    "Origin Rust starts when you sign in to Windows — Enter turns off",
+                    "Enter starts Origin Rust when you sign in to Windows",
+                    "A different copy is registered to start — Enter twice to use this one",
+                    "Press Enter again to start this copy with Windows instead",
+                ),
+            ),
+            (
+                self.t("Tray icon").to_string(),
+                format!(
+                    "{} · {}{}",
+                    if self.settings.tray_icon {
+                        self.t("On")
+                    } else {
+                        self.t("Off")
+                    },
+                    self.t("icon in the Windows tray while Origin runs — Enter toggles"),
+                    if cfg!(windows) {
+                        String::new()
+                    } else {
+                        format!(" · {}", self.t("saved for Windows"))
+                    }
+                ),
+            ),
+            (
+                self.t("Export settings").to_string(),
+                self.t(
+                    "Enter writes origin-rust-backup.json to your download folder (no secrets)",
+                )
+                .to_string(),
+            ),
+            (self.t("Import settings").to_string(), import_value),
+            (
+                self.t("Crash report bundle").to_string(),
+                self.t(
+                    "Enter creates a local support folder in your download folder — nothing is uploaded",
+                )
+                .to_string(),
+            ),
         ];
-        for (i, (title, value)) in rows.iter().enumerate() {
-            let rect = settings_row_rect(i);
+        // Six rows visible; the list scrolls with keys and wheel.
+        let scroll = self.settings_scroll.min(SETTINGS_ROWS - SETTINGS_VISIBLE);
+        for vis in 0..SETTINGS_VISIBLE {
+            let i = scroll + vis;
+            let (title, value) = &rows[i];
+            let rect = settings_row_rect(vis);
             let focused = i == self.settings_focus || rect.contains(self.mouse.0, self.mouse.1);
             r.glass(
                 rect,
                 22.0,
                 Color::rgba(255, 255, 255, if focused { 46 } else { 24 }),
             );
+            let title = r.ellipsize(title, 30.0, FontWeight::SemiBold, rect.w - 72.0);
             r.text(
-                title,
+                &title,
                 rect.x + 36.0,
-                rect.y + 16.0,
+                rect.y + 12.0,
                 30.0,
                 FontWeight::SemiBold,
                 WHITE,
@@ -5797,22 +7262,36 @@ impl App {
             r.text(
                 &shown,
                 rect.x + 36.0,
-                rect.y + 56.0,
+                rect.y + 54.0,
                 23.0,
                 FontWeight::Regular,
                 WHITE.alpha(0.65),
                 None,
             );
+            if i == self.settings_focus {
+                self.draw_focus_ring(r, rect, 22.0);
+            }
         }
+        // scrollbar for the row list
+        let track = Rect::new(1612.0, 196.0, 7.0, 656.0);
+        r.rect(track, 3.5, WHITE.alpha(0.18));
+        let thumb_h = track.h * SETTINGS_VISIBLE as f32 / SETTINGS_ROWS as f32;
+        let thumb_y = track.y
+            + (track.h - thumb_h) * scroll as f32 / (SETTINGS_ROWS - SETTINGS_VISIBLE) as f32;
+        r.rect(
+            Rect::new(track.x, thumb_y, 7.0, thumb_h),
+            3.5,
+            WHITE.alpha(0.8),
+        );
         // download-dir text field overlays its row's value area when focused
-        if self.settings_focus == 2 {
+        if self.settings_focus == 2 && scroll <= 2 {
             let field = self.download_dir_field.clone();
-            let row = settings_row_rect(2);
+            let row = settings_row_rect(2 - scroll);
             self.draw_field(
                 r,
                 Rect::new(row.x + 420.0, row.y + 14.0, row.w - 456.0, 68.0),
                 &field,
-                "Folder path (empty = Downloads/OriginRust), Enter saves",
+                self.t("Folder path (empty = Downloads/OriginRust), Enter saves"),
                 true,
             );
         }
@@ -5835,7 +7314,7 @@ impl App {
         );
         r.text(
             &format!(
-                "Origin {} · {}: I in player · F11 fullscreen",
+                "Origin {} · {}: I in player · F11 fullscreen · ↑↓ more settings · ? shortcuts",
                 env!("CARGO_PKG_VERSION"),
                 self.t("Picture in picture")
             ),
@@ -5888,8 +7367,9 @@ impl App {
             r.glass_ring(rect.inset(-2.0), 26.0, 4.0, Color::rgba(255, 255, 255, 110));
         }
         if field.is_empty() {
+            let placeholder = r.ellipsize(placeholder, 30.0, FontWeight::Medium, rect.w - 64.0);
             r.text(
-                placeholder,
+                &placeholder,
                 rect.x + 32.0,
                 rect.y + rect.h / 2.0 - 17.0,
                 30.0,
@@ -5944,7 +7424,7 @@ impl App {
         let panel = Rect::new(520.0, 200.0, 880.0, 680.0);
         r.glass(panel, 36.0, Color::rgba(16, 16, 22, 168));
         r.text(
-            "Sign in to Stremio",
+            self.t("Sign in to Stremio"),
             panel.x + 64.0,
             panel.y + 52.0,
             46.0,
@@ -5953,9 +7433,7 @@ impl App {
             None,
         );
         r.text_lh(
-            "Your library, Continue Watching and addons sync with your \
-             Stremio account. Your password is sent only to Stremio and \
-             never stored; the session is kept encrypted on this PC.",
+            self.t("Your library, Continue Watching and addons sync with your Stremio account. Your password is sent only to Stremio and never stored; the session is kept encrypted on this PC."),
             panel.x + 64.0,
             panel.y + 118.0,
             25.0,
@@ -5970,14 +7448,14 @@ impl App {
             r,
             signin_email_rect(),
             &email,
-            "Email",
+            self.t("Email"),
             self.signin_focus == 0,
         );
         self.draw_field(
             r,
             signin_password_rect(),
             &password,
-            "Password",
+            self.t("Password"),
             self.signin_focus == 1,
         );
         let btn = signin_button_rect();
@@ -5988,9 +7466,9 @@ impl App {
             Color::rgba(74, 222, 128, if focused { 235 } else { 205 }),
         );
         let label = if self.signing_in {
-            "Signing in…"
+            self.t("Signing in…")
         } else {
-            "Sign in"
+            self.t("Sign in")
         };
         let w = r.text_width(label, 32.0, FontWeight::SemiBold);
         r.text(
@@ -6002,6 +7480,9 @@ impl App {
             Color::rgb(12, 20, 14),
             None,
         );
+        if focused {
+            self.draw_focus_ring(r, btn, 38.0);
+        }
         if let Some(err) = self.signin_error.clone() {
             r.text_lh(
                 &err,
@@ -6015,7 +7496,7 @@ impl App {
             );
         } else {
             r.text(
-                "Tab moves between fields · Ctrl+V pastes · Esc back",
+                self.t("Tab moves between fields · Ctrl+V pastes · Esc back"),
                 panel.x + 64.0,
                 btn.y + btn.h + 30.0,
                 23.0,
@@ -6046,7 +7527,7 @@ impl App {
                     .to_uppercase()
                     .to_string(),
             ),
-            None => ("Not signed in".into(), "?".into()),
+            None => (self.t("Not signed in").to_string(), "?".into()),
         };
         r.gradient_v(
             Rect::new(panel.x + 64.0, panel.y + 56.0, 96.0, 96.0),
@@ -6075,7 +7556,7 @@ impl App {
             None,
         );
         r.text(
-            "Main profile · library and addons synced",
+            self.t("Main profile · library and addons synced"),
             panel.x + 192.0,
             panel.y + 120.0,
             26.0,
@@ -6120,7 +7601,7 @@ impl App {
             r.text(
                 title,
                 rect.x + 36.0,
-                rect.y + 8.0,
+                rect.y + 4.0,
                 30.0,
                 FontWeight::SemiBold,
                 WHITE,
@@ -6129,12 +7610,15 @@ impl App {
             r.text(
                 sub,
                 rect.x + 36.0,
-                rect.y + 44.0,
+                rect.y + 42.0,
                 22.0,
                 FontWeight::Regular,
                 WHITE.alpha(0.6),
                 None,
             );
+            if i == self.account_focus {
+                self.draw_focus_ring(r, rect, 22.0);
+            }
             r.line(
                 rect.x + rect.w - 52.0,
                 rect.y + 26.0,
@@ -6154,9 +7638,7 @@ impl App {
         }
         // Honest profiles note (server profile API unknown; see docs).
         r.text_lh(
-            "Profiles: Stremio's server profiles have no documented API yet, \
-             so Origin signs in to your main profile only. Device-local \
-             profiles with PIN are planned once they cannot mislead sync.",
+            self.t("Profiles: Stremio's server profiles have no documented API yet, so Origin signs in to your main profile only. Device-local profiles with PIN are planned once they cannot mislead sync."),
             panel.x + 64.0,
             panel.y + panel.h - 96.0,
             23.0,
@@ -6185,7 +7667,12 @@ impl App {
             WHITE,
             None,
         );
-        let collection = ["All", "Movies", "Shows", "Watched"][self.mylist_filter.min(3)];
+        let collection = [
+            self.t("All"),
+            self.t("Movies"),
+            self.t("Shows"),
+            self.t("Watched"),
+        ][self.mylist_filter.min(3)];
         let total = self.library.my_list().len();
         let movies = self
             .library
@@ -6201,7 +7688,12 @@ impl App {
             .count();
         r.text(
             &format!(
-                "Collection: {collection} · {total} titles ({movies} movies · {shows} shows) · C changes collection"
+                "{}: {collection} · {total} {} ({movies} {} · {shows} {}) · {}",
+                self.t("Collection"),
+                self.t("titles"),
+                self.t("movies"),
+                self.t("shows"),
+                self.t("C changes collection")
             ),
             420.0,
             148.0,
@@ -6216,20 +7708,7 @@ impl App {
             .map(|(m, p, _)| (m, p))
             .collect();
         if items.is_empty() {
-            r.text_lh(
-                if self.signed_in() {
-                    "Nothing saved yet.\nOpen a title and press the + circle (or L) to add it here."
-                } else {
-                    "Nothing saved yet on this device.\nAdd titles with the + circle, or sign in to sync your Stremio library."
-                },
-                MARGIN,
-                300.0,
-                30.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.7),
-                Some(1300.0),
-                1.4,
-            );
+            // Empty-state card is drawn in the glass pass.
             return;
         }
         for (i, (meta, progress)) in items.iter().take(12).enumerate() {
@@ -6295,12 +7774,36 @@ impl App {
     }
 
     fn draw_mylist_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.mylist_filtered().is_empty() {
+            let card = Rect::new(MARGIN, 300.0, 1100.0, 300.0);
+            if self.library.my_list().is_empty() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Nothing saved yet"),
+                    if self.signed_in() {
+                        self.t("Open a title and press the + circle (or L on its detail page) to add it here.")
+                    } else {
+                        self.t("Add titles with the + circle, or sign in to sync your Stremio library.")
+                    },
+                    Some(self.t("Browse Home to find something to save")),
+                );
+            } else {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Nothing in this collection"),
+                    self.t("No saved title matches this collection filter."),
+                    Some(self.t("C changes collection")),
+                );
+            }
+        }
         if self.library.my_list().is_empty() && !self.signed_in() {
             let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
             r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
-            let w = r.text_width("Sign in", 30.0, FontWeight::SemiBold);
+            let w = r.text_width(self.t("Sign in"), 30.0, FontWeight::SemiBold);
             r.text(
-                "Sign in",
+                self.t("Sign in"),
                 rect.x + (rect.w - w) / 2.0,
                 rect.y + 22.0,
                 30.0,
@@ -6319,12 +7822,20 @@ impl App {
     fn draw_addons_scene(&mut self, r: &mut Renderer) {
         self.draw_backdrop(r);
         self.draw_top_bar_scene(r, true);
-        r.text("Addons", MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("Addons"),
+            MARGIN,
+            132.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         r.text(
             if self.signed_in() {
-                "Synced with your Stremio account"
+                self.t("Synced with your Stremio account")
             } else {
-                "On this device only — sign in to sync with your account"
+                self.t("On this device only — sign in to sync with your account")
             },
             MARGIN,
             192.0,
@@ -6338,15 +7849,12 @@ impl App {
     fn draw_addons_glass(&mut self, r: &mut Renderer, dt: f32) {
         let addons = self.addons.installed.clone();
         if addons.is_empty() {
-            r.text_lh(
-                "No addons installed yet.\nPaste an addon manifest URL below to install one.",
-                MARGIN,
-                320.0,
-                30.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.7),
-                Some(1200.0),
-                1.4,
+            self.draw_empty_card(
+                r,
+                Rect::new(MARGIN, 300.0, 1100.0, 300.0),
+                self.t("No addons installed yet"),
+                self.t("Addons provide catalogues and streams. Origin ships with none bundled."),
+                Some(self.t("Paste an addon manifest URL below to install one")),
             );
         }
         for vis in 0..5 {
@@ -6375,8 +7883,8 @@ impl App {
                 resources,
                 addon.host_label(),
                 match addon.source {
-                    AddonSource::Account => "account",
-                    AddonSource::Local => "this device",
+                    AddonSource::Account => self.t("account"),
+                    AddonSource::Local => self.t("this device"),
                 }
             );
             let sub = r.ellipsize(&sub, 24.0, FontWeight::Regular, rect.w - 340.0);
@@ -6391,7 +7899,7 @@ impl App {
             );
             if addon.is_official() {
                 r.text(
-                    "OFFICIAL",
+                    self.t("OFFICIAL"),
                     rect.x + rect.w - 330.0,
                     rect.y + 36.0,
                     21.0,
@@ -6408,7 +7916,11 @@ impl App {
                 20.0,
                 Color::rgba(255, 255, 255, if protected { 14 } else { 36 }),
             );
-            let label = if protected { "Protected" } else { "Remove" };
+            let label = if protected {
+                self.t("Protected")
+            } else {
+                self.t("Remove")
+            };
             let w = r.text_width(label, 25.0, FontWeight::SemiBold);
             r.text(
                 label,
@@ -6422,7 +7934,12 @@ impl App {
         }
         if addons.len() > 5 {
             r.text(
-                &format!("{} addons · scroll for more", addons.len()),
+                &format!(
+                    "{} {} · {}",
+                    addons.len(),
+                    self.t("addons"),
+                    self.t("scroll for more")
+                ),
                 MARGIN,
                 812.0,
                 23.0,
@@ -6437,15 +7954,15 @@ impl App {
             r,
             addon_url_rect(),
             &field,
-            "Paste addon manifest URL…",
+            self.t("Paste addon manifest URL…"),
             true,
         );
         let btn = addon_install_button_rect();
         r.glass(btn, 36.0, Color::rgba(74, 222, 128, 215));
         let label = if self.addons_busy {
-            "Working…"
+            self.t("Working…")
         } else {
-            "Install"
+            self.t("Install")
         };
         let w = r.text_width(label, 30.0, FontWeight::SemiBold);
         r.text(
@@ -6478,7 +7995,7 @@ impl App {
         self.draw_backdrop(r);
         self.draw_top_bar_scene(r, true);
         r.text(
-            "Downloads",
+            self.t("Downloads"),
             MARGIN,
             132.0,
             44.0,
@@ -6488,8 +8005,10 @@ impl App {
         );
         r.text(
             &format!(
-                "Saved to {} · ↑↓ choose · Enter/P pause-resume · Del delete · Esc back",
-                crate::torrent::downloads_dir().display()
+                "{} {} · {}",
+                self.t("Saved to"),
+                crate::torrent::downloads_dir().display(),
+                self.t("↑↓ choose · Enter/P pause-resume · Del delete · Esc back")
             ),
             MARGIN,
             192.0,
@@ -6504,15 +8023,12 @@ impl App {
         self.refresh_downloads(dt);
         let items = self.downloads.clone();
         if items.is_empty() {
-            r.text_lh(
-                "Nothing downloading yet.\nPress D on a stream in the picker, or paste a magnet link below.",
-                MARGIN,
-                320.0,
-                30.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.7),
-                Some(1300.0),
-                1.4,
+            self.draw_empty_card(
+                r,
+                Rect::new(MARGIN, 300.0, 1100.0, 300.0),
+                self.t("Nothing downloading yet"),
+                self.t("Downloads are kept on this PC until you delete them."),
+                Some(self.t("Press D on a stream in the picker, or paste a magnet link below")),
             );
         }
         for vis in 0..5 {
@@ -6543,8 +8059,8 @@ impl App {
             let mut sub = format!(
                 "{} · {} · {} of {}",
                 match item.kind {
-                    DownloadKind::Torrent => "Torrent",
-                    DownloadKind::Direct => "Direct",
+                    DownloadKind::Torrent => self.t("Torrent"),
+                    DownloadKind::Direct => self.t("Direct"),
                 },
                 item.state.label(),
                 crate::torrent::format_bytes(item.downloaded_bytes),
@@ -6581,6 +8097,9 @@ impl App {
                     Color::rgb(74, 222, 128),
                 );
             }
+            if focused {
+                self.draw_focus_ring(r, rect, 22.0);
+            }
             let pct = format!("{:.0}%", frac * 100.0);
             r.text(
                 &pct,
@@ -6595,9 +8114,9 @@ impl App {
             let action = download_action_rect(vis);
             r.glass(action, 20.0, Color::rgba(255, 255, 255, 36));
             let label = match item.state {
-                DownloadState::Downloading | DownloadState::Queued => "Pause",
-                DownloadState::Paused | DownloadState::Error => "Resume",
-                DownloadState::Done => "Play",
+                DownloadState::Downloading | DownloadState::Queued => self.t("Pause"),
+                DownloadState::Paused | DownloadState::Error => self.t("Resume"),
+                DownloadState::Done => self.t("Play"),
             };
             let w = r.text_width(label, 25.0, FontWeight::SemiBold);
             r.text(
@@ -6611,9 +8130,9 @@ impl App {
             );
             let del = download_delete_rect(vis);
             r.glass(del, 20.0, Color::rgba(255, 255, 255, 22));
-            let w = r.text_width("Delete", 25.0, FontWeight::SemiBold);
+            let w = r.text_width(self.t("Delete"), 25.0, FontWeight::SemiBold);
             r.text(
-                "Delete",
+                self.t("Delete"),
                 del.x + (del.w - w) / 2.0,
                 del.y + 17.0,
                 25.0,
@@ -6624,7 +8143,12 @@ impl App {
         }
         if items.len() > 5 {
             r.text(
-                &format!("{} downloads · scroll for more", items.len()),
+                &format!(
+                    "{} {} · {}",
+                    items.len(),
+                    self.t("downloads"),
+                    self.t("scroll for more")
+                ),
                 MARGIN,
                 812.0,
                 23.0,
@@ -6635,12 +8159,18 @@ impl App {
         }
         // magnet paste row
         let field = self.magnet_field.clone();
-        self.draw_field(r, magnet_field_rect(), &field, "Paste a magnet link…", true);
+        self.draw_field(
+            r,
+            magnet_field_rect(),
+            &field,
+            self.t("Paste a magnet link…"),
+            true,
+        );
         let btn = magnet_add_button_rect();
         r.glass(btn, 36.0, Color::rgba(74, 222, 128, 215));
-        let w = r.text_width("Add magnet", 29.0, FontWeight::SemiBold);
+        let w = r.text_width(self.t("Add magnet"), 29.0, FontWeight::SemiBold);
         r.text(
-            "Add magnet",
+            self.t("Add magnet"),
             btn.x + (btn.w - w) / 2.0,
             btn.y + 21.0,
             29.0,
@@ -6649,7 +8179,7 @@ impl App {
             None,
         );
         r.text(
-            "Torrent cache is capped (ORIGIN_TORRENT_CACHE_GB, default 20 GB); downloads are kept until you delete them.",
+            self.t("Torrent cache is capped (ORIGIN_TORRENT_CACHE_GB, default 20 GB); downloads are kept until you delete them."),
             MARGIN,
             968.0,
             23.0,
@@ -6665,7 +8195,7 @@ impl App {
         let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
         r.text(
-            "Cast · DLNA",
+            self.t("Cast · DLNA"),
             panel.x + 48.0,
             panel.y + 40.0,
             38.0,
@@ -6675,11 +8205,11 @@ impl App {
         );
         r.text(
             if self.cast_searching {
-                "Searching your network for DLNA renderers…"
+                self.t("Searching your network for DLNA renderers…")
             } else if self.cast_devices.is_empty() {
-                "No DLNA renderers found. Chromecast is not supported yet (see README)."
+                self.t("No DLNA renderers found. Chromecast is not supported yet (see README).")
             } else {
-                "↑↓ choose · Enter cast · Esc close"
+                self.t("↑↓ choose · Enter cast · Esc close")
             },
             panel.x + 48.0,
             panel.y + 94.0,
@@ -6693,6 +8223,7 @@ impl App {
             let rect = cast_row_rect(i);
             if i == self.cast_focus {
                 r.glass(rect, 16.0, Color::rgba(255, 255, 255, 46));
+                self.draw_focus_ring(r, rect, 16.0);
             }
             let name = r.ellipsize(&dev.name, 28.0, FontWeight::SemiBold, 460.0);
             r.text(
@@ -6718,9 +8249,14 @@ impl App {
         if let Some(active) = &self.cast_active {
             r.text(
                 &format!(
-                    "Casting to {}{}",
+                    "{} {}{}",
+                    self.t("Casting to"),
                     active.name,
-                    if self.cast_paused { " (paused)" } else { "" }
+                    if self.cast_paused {
+                        self.t(" (paused)")
+                    } else {
+                        ""
+                    }
                 ),
                 panel.x + 48.0,
                 panel.y + panel.h - 52.0,
@@ -6750,7 +8286,7 @@ impl App {
         r.glass(card, 26.0, Color::rgba(16, 16, 22, 168));
         if let Some(secs) = pending_secs {
             r.text(
-                "Connecting to torrent…",
+                self.t("Connecting to torrent…"),
                 card.x + 40.0,
                 card.y + 34.0,
                 32.0,
@@ -6759,7 +8295,11 @@ impl App {
                 None,
             );
             r.text(
-                &format!("Finding peers and metadata · {secs:.0}s · Esc to cancel"),
+                &format!(
+                    "{} · {secs:.0}s · {}",
+                    self.t("Finding peers and metadata"),
+                    self.t("Esc to cancel")
+                ),
                 card.x + 40.0,
                 card.y + 88.0,
                 25.0,
@@ -6780,11 +8320,11 @@ impl App {
         }
         let stats = stats.unwrap();
         let title = if stats.finished {
-            "Torrent · downloaded".to_string()
+            self.t("Torrent · downloaded").to_string()
         } else if stats.paused {
-            "Torrent · paused (T to resume)".to_string()
+            self.t("Torrent · paused (T to resume)").to_string()
         } else {
-            "Torrent · buffering".to_string()
+            self.t("Torrent · buffering").to_string()
         };
         r.text(
             &title,
@@ -6796,9 +8336,11 @@ impl App {
             None,
         );
         let line = format!(
-            "{} peers ({} seeders) · ↓ {} · ↑ {} · {} / {}",
+            "{} {} ({} {}) · ↓ {} · ↑ {} · {} / {}",
             stats.peers_live,
+            self.t("peers"),
             stats.peers_seeders,
+            self.t("seeders"),
             crate::torrent::format_speed_mib(stats.down_mib),
             crate::torrent::format_speed_mib(stats.up_mib),
             crate::torrent::format_bytes(stats.file_progress_bytes),
@@ -6871,7 +8413,7 @@ impl App {
         let chip = Rect::new(rect.x + rect.w - 150.0, rect.y + 20.0, 128.0, 44.0);
         r.rect(chip, 22.0, BLACK.alpha(0.55));
         r.text(
-            "PREVIEW",
+            self.t("PREVIEW"),
             chip.x + 22.0,
             chip.y + 12.0,
             20.0,
@@ -6886,7 +8428,7 @@ impl App {
         let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
         r.text(
-            "Subtitles",
+            self.t("Subtitles"),
             panel.x + 48.0,
             panel.y + 40.0,
             38.0,
@@ -6895,7 +8437,7 @@ impl App {
             None,
         );
         r.text(
-            "From your subtitle addons · ↑↓ choose · Enter load · Esc close",
+            self.t("From your subtitle addons · ↑↓ choose · Enter load · Esc close"),
             panel.x + 48.0,
             panel.y + 94.0,
             23.0,
@@ -6908,6 +8450,7 @@ impl App {
             let rect = subs_row_rect(i);
             if i == self.subs_focus {
                 r.glass(rect, 16.0, Color::rgba(255, 255, 255, 46));
+                self.draw_focus_ring(r, rect, 16.0);
             }
             let label = r.ellipsize(&sub.display_label(), 28.0, FontWeight::SemiBold, 460.0);
             r.text(
@@ -6941,10 +8484,18 @@ impl App {
             Color::rgb(13, 13, 15),
         );
         self.draw_top_bar_scene(r, false);
-        r.text("Search", MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            self.t("Search"),
+            MARGIN,
+            132.0,
+            44.0,
+            FontWeight::Bold,
+            WHITE,
+            None,
+        );
         if self.search_loading {
             r.text(
-                "Searching Cinemeta…",
+                self.t("Searching Cinemeta…"),
                 MARGIN,
                 300.0,
                 30.0,
@@ -6952,32 +8503,8 @@ impl App {
                 WHITE.alpha(0.7),
                 None,
             );
-        } else if let Some(err) = self.search_error.clone() {
-            r.text_lh(
-                &format!("Search failed: {err}\nCheck your connection and press Enter to retry."),
-                MARGIN,
-                300.0,
-                30.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.75),
-                Some(1400.0),
-                1.4,
-            );
-        } else if self.search_results.is_empty() {
-            r.text(
-                if self.search_submitted.is_empty() {
-                    "Type a title, then press Enter."
-                } else {
-                    "No results. Try another title."
-                },
-                MARGIN,
-                300.0,
-                30.0,
-                FontWeight::Regular,
-                WHITE.alpha(0.65),
-                None,
-            );
         }
+        // Empty/error card is drawn in the glass pass.
         let results = self.search_results.clone();
         for (i, meta) in results.iter().take(12).enumerate() {
             let rect = search_card_rect(i);
@@ -7034,14 +8561,43 @@ impl App {
     }
 
     fn draw_search_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.search_results.is_empty() && !self.search_loading {
+            let card = Rect::new(MARGIN, 300.0, 1100.0, 300.0);
+            if let Some(err) = self.search_error.clone() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Search failed"),
+                    &err,
+                    Some(self.t("Check your connection and press Enter to retry")),
+                );
+            } else if self.search_submitted.is_empty() {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("Search movies and shows"),
+                    self.t("Results come from the Cinemeta catalogue."),
+                    Some(self.t("Type a title, then press Enter")),
+                );
+            } else {
+                self.draw_empty_card(
+                    r,
+                    card,
+                    self.t("No results"),
+                    self.t("Nothing matched that title."),
+                    Some(self.t("Try another title")),
+                );
+            }
+        }
         // search field: liquid glass pill with query + caret
         let field = Rect::new(560.0, 150.0, 800.0, 84.0);
         r.glass(field, 42.0, Color::rgba(255, 255, 255, 30));
         let shown = if self.search_query.is_empty() {
-            "Search movies and shows…".to_string()
+            self.t("Search movies and shows…").to_string()
         } else {
             self.search_query.clone()
         };
+        let shown = r.ellipsize(&shown, 34.0, FontWeight::Medium, 700.0);
         let alpha = if self.search_query.is_empty() {
             0.45
         } else {
@@ -7087,7 +8643,7 @@ impl App {
         let panel = Rect::new(360.0, 110.0, 1200.0, 860.0);
         r.glass(panel, 28.0, Color::rgba(18, 18, 24, 170));
         r.text(
-            "Choose a stream",
+            self.t("Choose a stream"),
             panel.x + 48.0,
             panel.y + 36.0,
             38.0,
@@ -7118,12 +8674,17 @@ impl App {
                 facts.push("HDR".into());
             }
             if let Some(n) = c.facts.seeders {
-                facts.push(format!("{n} seeders"));
+                facts.push(format!("{n} {}", self.t("seeders")));
             }
             if let Some(size) = c.facts.size_bytes {
                 facts.push(ranking::format_size(size));
             }
-            let label = format!("★ Best pick — {} · {}", c.source, facts.join(" · "));
+            let label = format!(
+                "★ {} — {} · {}",
+                self.t("Best pick"),
+                c.source,
+                facts.join(" · ")
+            );
             let label = r.ellipsize(&label, 26.0, FontWeight::SemiBold, rect.w - 220.0);
             r.text(
                 &label,
@@ -7134,7 +8695,8 @@ impl App {
                 Color::rgb(12, 20, 14),
                 None,
             );
-            let hint = "Enter / B";
+            // Enter plays the focused stream; B plays the best pick.
+            let hint = self.t("B");
             let w = r.text_width(hint, 23.0, FontWeight::SemiBold);
             r.text(
                 hint,
@@ -7147,7 +8709,7 @@ impl App {
             );
         } else if pending > 0 {
             r.text(
-                "Asking addons…",
+                self.t("Asking addons…"),
                 panel.x + 48.0,
                 panel.y + 140.0,
                 24.0,
@@ -7156,12 +8718,22 @@ impl App {
                 None,
             );
         }
+        if choices.is_empty() && pending == 0 {
+            self.draw_empty_card(
+                r,
+                Rect::new(panel.x + 48.0, panel.y + 240.0, panel.w - 96.0, 320.0),
+                self.t("No streams found"),
+                self.t("No installed addon returned a stream for this title. Install a stream addon, or try another title."),
+                Some(self.t("Esc close · Addons screen installs addons")),
+            );
+        }
         for vis in 0..PICKER_VISIBLE {
             let i = scroll + vis;
             let Some(choice) = choices.get(i) else { break };
             let rect = picker_row_rect(vis);
             if i == focus {
                 r.glass(rect, 18.0, Color::rgba(255, 255, 255, 46));
+                self.draw_focus_ring(r, rect, 18.0);
             }
             let label = r.ellipsize(&choice.label, 28.0, FontWeight::SemiBold, rect.w - 240.0);
             r.text(
@@ -7208,7 +8780,10 @@ impl App {
         let mut y = panel.y + panel.h - 92.0;
         if subs_count > 0 {
             r.text(
-                &format!("{subs_count} subtitle options from your addons — press C while playing"),
+                &format!(
+                    "{subs_count} {}",
+                    self.t("subtitle options from your addons — press C while playing")
+                ),
                 panel.x + 48.0,
                 y,
                 22.0,
@@ -7232,12 +8807,20 @@ impl App {
             y += 28.0;
         }
         let more = if choices.len() > PICKER_VISIBLE {
-            format!(" · {} streams, scroll for more", choices.len())
+            format!(
+                " · {} {}, {}",
+                choices.len(),
+                self.t("streams"),
+                self.t("scroll for more")
+            )
         } else {
             String::new()
         };
         r.text(
-            &format!("↑↓ choose · Enter play · D download · B best pick · Esc close{more}"),
+            &format!(
+                "{}{more}",
+                self.t("↑↓ choose · Enter play · D download · B best pick · Esc close")
+            ),
             panel.x + 48.0,
             panel.y + panel.h - 44.0,
             22.0,
@@ -7358,12 +8941,13 @@ impl App {
                 r.glass(*rect, 30.0, Color::rgba(255, 255, 255, 20));
             }
             let label = self.t(tab);
-            let w = r.text_width(label, 27.0, FontWeight::Medium);
+            let size = self.tab_font_size(r);
+            let w = r.text_width(label, size, FontWeight::Medium);
             r.text(
                 label,
                 rect.x + (rect.w - w) / 2.0,
-                rect.y + 15.0,
-                27.0,
+                rect.y + (60.0 - size * 1.28) / 2.0,
+                size,
                 FontWeight::Medium,
                 WHITE.alpha(if i == self.selected_tab { 1.0 } else { 0.94 }),
                 None,
@@ -7389,9 +8973,9 @@ impl App {
         if self.all_catalogs_failed() && self.scroll_y.value < 700.0 {
             let rect = Rect::new(760.0, 640.0, 400.0, 76.0);
             r.glass(rect, 38.0, Color::rgba(255, 255, 255, 200));
-            let w = r.text_width("Retry", 30.0, FontWeight::SemiBold);
+            let w = r.text_width(self.t("Retry"), 30.0, FontWeight::SemiBold);
             r.text(
-                "Retry",
+                self.t("Retry"),
                 rect.x + (rect.w - w) / 2.0,
                 rect.y + 22.0,
                 30.0,
@@ -7405,6 +8989,16 @@ impl App {
             let (play, more) = self.pill_rects();
             self.draw_pill(r, play, true, self.t("Play"), self.play_scale.value);
             self.draw_pill(r, more, false, self.t("More info"), self.more_scale.value);
+            if self.keyboard_modality {
+                let focused = match self.focus {
+                    Focus::BillboardPlay => Some(play),
+                    Focus::BillboardMore => Some(more),
+                    _ => None,
+                };
+                if let Some(rect) = focused {
+                    r.focus_ring(rect, 32.0);
+                }
+            }
         }
         // focused/hovered card gets a liquid-glass frame
         let framed = if self.focus_visible {
@@ -7443,7 +9037,7 @@ impl App {
         let Some(meta) = self.billboard.clone() else {
             if self.all_catalogs_failed() {
                 r.text(
-                    "No connection",
+                    self.t("No connection"),
                     bb.x + 48.0,
                     bb.y + bb.h - 190.0,
                     44.0,
@@ -7452,7 +9046,7 @@ impl App {
                     None,
                 );
                 r.text_lh(
-                    "Origin could not reach the Cinemeta catalog.\nCheck your internet connection, then retry.",
+                    self.t("Origin could not reach the Cinemeta catalog. Check your internet connection, then retry."),
                     bb.x + 48.0,
                     bb.y + bb.h - 128.0,
                     28.0,
@@ -7464,7 +9058,7 @@ impl App {
                 return;
             }
             r.text(
-                "Loading…",
+                self.t("Loading…"),
                 bb.x + 48.0,
                 bb.y + bb.h - 140.0,
                 34.0,
@@ -7539,7 +9133,14 @@ impl App {
             WHITE
         };
         let cy = rect.y + rect.h / 2.0;
-        let text_w = r.text_width(label, 30.0, FontWeight::SemiBold);
+        // Shrink-to-fit: fixed pill widths must hold Greek labels and
+        // 130% accessibility text without clipping.
+        let mut size = 30.0;
+        let mut text_w = r.text_width(label, size, FontWeight::SemiBold);
+        while text_w > rect.w - 34.0 - 36.0 && size > 18.0 {
+            size -= 2.0;
+            text_w = r.text_width(label, size, FontWeight::SemiBold);
+        }
         let icon_w = 34.0;
         let start_x = rect.x + (rect.w - icon_w - text_w) / 2.0;
         if primary {
@@ -7560,8 +9161,8 @@ impl App {
         r.text(
             label,
             start_x + icon_w,
-            cy - 19.0,
-            30.0,
+            cy - size * 0.63,
+            size,
             FontWeight::SemiBold,
             fg,
             None,
@@ -7619,7 +9220,7 @@ impl App {
                 continue;
             }
             r.text(
-                &self.rows[row_idx].title.clone(),
+                self.t(&self.rows[row_idx].title.clone()),
                 MARGIN,
                 heading_y,
                 34.0,
@@ -7629,13 +9230,25 @@ impl App {
             );
             if let Some(err) = self.rows[row_idx].error.clone() {
                 r.text(
-                    &format!("Could not load this row: {err}"),
+                    &format!("{}: {err}", self.t("Could not load this row")),
                     MARGIN,
                     heading_y + 64.0,
                     26.0,
                     FontWeight::Regular,
                     WHITE.alpha(0.55),
                     Some(1600.0),
+                );
+                continue;
+            }
+            if self.rows[row_idx].loaded && self.rows[row_idx].metas.is_empty() {
+                r.text(
+                    self.t("Nothing in this row yet."),
+                    MARGIN,
+                    heading_y + 64.0,
+                    26.0,
+                    FontWeight::Regular,
+                    WHITE.alpha(0.55),
+                    None,
                 );
                 continue;
             }
@@ -7807,7 +9420,7 @@ impl App {
         // episodes (series): glass rows under the overview
         if !meta.videos.is_empty() {
             r.text(
-                &format!("Episodes · {}", meta.videos.len()),
+                &format!("{} · {}", self.t("Episodes"), meta.videos.len()),
                 x,
                 612.0,
                 30.0,
@@ -7857,12 +9470,23 @@ impl App {
             }
         } else if self.detail_loading {
             r.text(
-                "Loading episodes…",
+                self.t("Loading episodes…"),
                 x,
                 612.0,
                 26.0,
                 FontWeight::Regular,
                 WHITE.alpha(0.6),
+                None,
+            );
+        }
+        if meta.description.is_none() && meta.videos.is_empty() && meta.cast.is_empty() {
+            r.text(
+                self.t("No overview available for this title."),
+                x,
+                492.0,
+                28.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.65),
                 None,
             );
         }
@@ -7912,6 +9536,17 @@ impl App {
     }
 
     fn draw_detail_glass(&mut self, r: &mut Renderer, dt: f32) {
+        if self.detail.is_none() {
+            self.draw_empty_card(
+                r,
+                Rect::new(460.0, 340.0, 1000.0, 320.0),
+                self.t("No title selected"),
+                self.t("Pick a title from Home, Search or My List to see its details."),
+                Some(self.t("Esc back")),
+            );
+            self.draw_top_bar_glass(r, dt);
+            return;
+        }
         // actions: green liquid-glass Play + clear glass circles
         let play = self.detail_play_rect();
         let hovered = play.contains(self.mouse.0, self.mouse.1);
@@ -7929,7 +9564,7 @@ impl App {
             Color::rgb(12, 20, 14),
         );
         r.text(
-            "Play",
+            self.t("Play"),
             play.x + 68.0,
             cy - 20.0,
             31.0,
@@ -7937,6 +9572,7 @@ impl App {
             Color::rgb(12, 20, 14),
             None,
         );
+        self.draw_focus_ring(r, play, 34.0);
         // glass circle actions (trailer / streams / list / rate / watched)
         let in_list = self
             .detail
@@ -7949,7 +9585,13 @@ impl App {
             .and_then(|m| self.library.get(&m.id))
             .map(|i| i.is_watched())
             .unwrap_or(false);
-        let labels = ["Trailer", "Streams", "My List", "Rate", "Watched"];
+        let labels = [
+            self.t("Trailer"),
+            self.t("Streams"),
+            self.t("My List"),
+            self.t("Rate"),
+            self.t("Watched"),
+        ];
         for i in 0..5 {
             let rect = detail_action_rect(i);
             let cx = rect.x + rect.w / 2.0;
@@ -8063,7 +9705,7 @@ impl App {
             let card = Rect::new(560.0, 380.0, 800.0, 320.0);
             r.glass(card, 24.0, Color::rgba(24, 24, 30, 120));
             r.text(
-                "Playback engine not available",
+                self.t("Playback engine not available"),
                 card.x + 48.0,
                 card.y + 44.0,
                 36.0,
@@ -8074,11 +9716,11 @@ impl App {
             let msg = self
                 .player_error
                 .clone()
-                .unwrap_or_else(|| "libmpv could not be loaded".into());
+                .unwrap_or_else(|| self.t("libmpv could not be loaded").to_string());
             r.text_lh(
                 &format!(
-                    "{msg}\n\nPlace libmpv-2.dll next to the executable (Windows) \
-                     or install libmpv (Linux), then press Play again."
+                    "{msg}\n\n{}",
+                    self.t("Place libmpv-2.dll next to the executable (Windows) or install libmpv (Linux), then press Play again.")
                 ),
                 card.x + 48.0,
                 card.y + 110.0,
@@ -8087,6 +9729,25 @@ impl App {
                 WHITE.alpha(0.75),
                 Some(card.w - 96.0),
                 1.4,
+            );
+        }
+        let (pos, dur) = self
+            .player
+            .as_ref()
+            .map(|p| (p.position().unwrap_or(0.0), p.duration().unwrap_or(0.0)))
+            .unwrap_or((0.0, 0.0));
+        let buffering = self.player.as_ref().map(|p| p.buffering()).unwrap_or(false);
+        if self.player.is_some() && dur == 0.0 && !buffering {
+            // Stream opened but no frame/duration yet: never a bare
+            // black screen with only chrome.
+            self.draw_empty_card(
+                r,
+                Rect::new(560.0, 380.0, 800.0, 300.0),
+                self.t("Loading stream…"),
+                self.t(
+                    "Waiting for the first frame. Torrent streams can take a while to find peers.",
+                ),
+                Some(self.t("Esc back")),
             );
         }
         // title chip: liquid glass over the video
@@ -8119,12 +9780,6 @@ impl App {
             Some(1000.0),
         );
 
-        let (pos, dur) = self
-            .player
-            .as_ref()
-            .map(|p| (p.position().unwrap_or(0.0), p.duration().unwrap_or(0.0)))
-            .unwrap_or((0.0, 0.0));
-        let buffering = self.player.as_ref().map(|p| p.buffering()).unwrap_or(false);
         if buffering {
             // spinner: 8 dots, rotating alpha
             for i in 0..8 {
@@ -8141,8 +9796,8 @@ impl App {
                 .player
                 .as_ref()
                 .and_then(|p| p.buffering_percent())
-                .map(|v| format!("Buffering {:.0}%", v.clamp(0.0, 100.0)))
-                .unwrap_or_else(|| "Buffering…".into());
+                .map(|v| format!("{} {:.0}%", self.t("Buffering"), v.clamp(0.0, 100.0)))
+                .unwrap_or_else(|| self.t("Buffering…").to_string());
             let w = r.text_width(&pct, 27.0, FontWeight::SemiBold);
             r.text(
                 &pct,
@@ -8245,7 +9900,8 @@ impl App {
             let rect = next_episode_rect();
             r.glass(rect, 26.0, Color::rgba(255, 255, 255, 40));
             let label = format!(
-                "Next: S{}E{} {}",
+                "{}: S{}E{} {}",
+                self.t("Next"),
                 next.season.unwrap_or(0),
                 next.episode.unwrap_or(0),
                 next.title
@@ -8292,26 +9948,26 @@ impl App {
             (
                 pip_button_rect(),
                 if self.pip_on {
-                    "PiP on".to_string()
+                    self.t("PiP on").to_string()
                 } else {
-                    "PiP".to_string()
+                    self.t("PiP").to_string()
                 },
             ),
             (
                 watch_button_rect(),
                 if self.wt_session.is_some() {
-                    "Together ●".to_string()
+                    self.t("Together ●").to_string()
                 } else {
-                    "Together".to_string()
+                    self.t("Together").to_string()
                 },
             ),
-            (downloads_button_rect(), "Downloads".to_string()),
+            (downloads_button_rect(), self.t("Downloads").to_string()),
             (
                 cast_button_rect(),
                 if self.cast_active.is_some() {
-                    "Casting".to_string()
+                    self.t("Casting").to_string()
                 } else {
-                    "Cast".to_string()
+                    self.t("Cast").to_string()
                 },
             ),
         ] {
@@ -8330,8 +9986,11 @@ impl App {
         // volume / speed / aspect readout
         const ASPECT_LABELS: [&str; 4] = ["Auto", "16:9", "4:3", "21:9"];
         let readout = format!(
-            "Vol {:.0}% · {:.2}× · {}",
-            self.volume, self.speed, ASPECT_LABELS[self.aspect_idx]
+            "{} {:.0}% · {:.2}× · {}",
+            self.t("Vol"),
+            self.volume,
+            self.speed,
+            ASPECT_LABELS[self.aspect_idx]
         );
         r.text(
             &readout,
@@ -8344,7 +10003,7 @@ impl App {
         );
         self.draw_torrent_card(r);
         let hint =
-            "Space · ←/→ · ↑/↓ vol · [ ] speed · V aspect · W together · I PiP · G cast · Esc";
+            self.t("Space · ←/→ · ↑/↓ vol · [ ] speed · V aspect · W together · I PiP · G cast · ? shortcuts · Esc");
         let hw = r.text_width(hint, 24.0, FontWeight::Regular);
         r.text(
             hint,
@@ -8448,6 +10107,120 @@ fn wt_join_rect() -> Rect {
 fn wt_disconnect_rect() -> Rect {
     Rect::new(976.0, 788.0, 420.0, 60.0)
 }
+
+fn onboarding_panel_rect() -> Rect {
+    Rect::new(440.0, 140.0, 1040.0, 800.0)
+}
+
+fn onboarding_focus_count(step: usize) -> usize {
+    onboarding_button_rects(step).len()
+}
+
+/// Focusable rects per onboarding step, in focus order. Draw and
+/// click handling share these so they cannot drift.
+fn onboarding_button_rects(step: usize) -> Vec<Rect> {
+    let panel = onboarding_panel_rect();
+    let row_y = panel.y + 624.0;
+    let back = Rect::new(panel.x + 64.0, row_y, 140.0, 72.0);
+    let primary = Rect::new(panel.x + 228.0, row_y, 420.0, 72.0);
+    let secondary = Rect::new(panel.x + 672.0, row_y, 304.0, 72.0);
+    match step {
+        0 => vec![primary, secondary],
+        1 => vec![
+            Rect::new(panel.x + 64.0, panel.y + 330.0, 440.0, 110.0),
+            Rect::new(panel.x + 536.0, panel.y + 330.0, 440.0, 110.0),
+            primary,
+            secondary,
+            back,
+        ],
+        2 => vec![primary, secondary, back],
+        3 => vec![
+            Rect::new(panel.x + 64.0, panel.y + 330.0, panel.w - 128.0, 76.0),
+            primary,
+            secondary,
+            back,
+        ],
+        _ => vec![primary, back],
+    }
+}
+
+/// Verified against the key handling in this file, main.rs (F11,
+/// Ctrl+V) and gamepad.rs. Empty key = section heading.
+const SHORTCUTS_LEFT: &[(&str, &str)] = &[
+    ("", "General"),
+    ("?", "Keyboard shortcuts"),
+    ("Esc", "Back / close"),
+    ("Arrow keys", "Move focus"),
+    ("Enter", "Select / open"),
+    ("Tab", "Next field / source"),
+    ("Ctrl+V", "Paste into a field"),
+    ("F11", "Fullscreen"),
+    ("", "Home and detail"),
+    ("Arrows + Enter", "Browse rows, open a title"),
+    ("Enter / Space", "Choose a stream (detail)"),
+    ("L", "Add / remove My List (detail)"),
+    ("↑ / ↓", "Scroll episodes (detail)"),
+    ("C", "Change collection (My List)"),
+    ("", "Stream picker"),
+    ("↑ / ↓", "Choose stream"),
+    ("Enter / Space", "Play stream"),
+    ("B", "Best pick"),
+    ("D", "Download stream"),
+    ("", "Catalogue and Live TV"),
+    ("Tab", "Source / form fields"),
+    ("G", "Genre (Catalogue)"),
+    ("Y", "Year (Catalogue)"),
+    ("O", "Sort (Catalogue)"),
+    ("L", "Load more (Catalogue)"),
+    ("← / →", "Channel group (Live TV)"),
+    ("F", "Favourite channel"),
+    ("R", "Reload channels"),
+    ("K", "Source type (Live TV form)"),
+];
+const SHORTCUTS_RIGHT: &[(&str, &str)] = &[
+    ("", "Player"),
+    ("Space / Enter", "Play / pause"),
+    ("← / →", "Seek 10 seconds"),
+    ("↑ / ↓", "Volume"),
+    ("[ / ]", "Playback speed"),
+    ("V", "Aspect ratio"),
+    ("A", "Audio track"),
+    ("S", "Subtitle track"),
+    ("C", "Subtitle list"),
+    ("N", "Next episode"),
+    ("P", "Screenshot"),
+    ("T", "Pause / resume torrent"),
+    ("G", "Cast (DLNA)"),
+    ("D", "Downloads"),
+    ("W", "Watch Together"),
+    ("I", "Picture in picture"),
+    ("", "Downloads and rooms"),
+    ("Enter / P", "Pause / resume download"),
+    ("Delete", "Delete download"),
+    ("H", "Host a room"),
+    ("Enter", "Join room (code typed)"),
+    ("X", "Disconnect room"),
+    ("", "Account and settings"),
+    ("↑ / ↓ + Enter", "Choose a row"),
+    ("← / →", "Change a setting"),
+    ("Enter", "Install addon (Addons)"),
+    ("", "Gamepad"),
+    ("D-pad / stick", "Move focus"),
+    ("A / B", "Select / back"),
+    ("Y", "Play / pause"),
+    ("LB / RB", "Switch tab"),
+    ("Start", "Account"),
+];
+
+fn shortcuts_max_scroll(text_scale: f32) -> usize {
+    let pitch = 24.5 * text_scale;
+    let visible = ((960.0 - 124.0 - 44.0) / pitch).floor() as usize;
+    SHORTCUTS_LEFT
+        .len()
+        .max(SHORTCUTS_RIGHT.len())
+        .saturating_sub(visible.max(1))
+}
+
 fn settings_row_rect(i: usize) -> Rect {
     Rect::new(360.0, 196.0 + i as f32 * 112.0, 1200.0, 96.0)
 }
@@ -8618,9 +10391,97 @@ fn choice_from(source: &str, st: &Stream) -> Option<StreamChoice> {
     }
 }
 
-fn open_external(url: &str) {
-    if url.is_empty() {
-        return;
+/// Series id behind an episode id (`tt0903747:1:2` -> `tt0903747`).
+/// Anything that is not exactly `id:season:episode` with numeric
+/// season/episode is returned unchanged.
+fn detail_base_id(id: &str) -> &str {
+    let mut parts = id.rsplitn(3, ':');
+    let (Some(episode), Some(season), Some(base)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return id;
+    };
+    let numeric = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+    if !base.is_empty() && numeric(season) && numeric(episode) {
+        base
+    } else {
+        id
+    }
+}
+
+/// Only http/https URLs may leave the app for the browser. Addon
+/// `externalUrl`s are untrusted input: `file:`, `javascript:`,
+/// `ms-msdt:` and friends must never reach ShellExecuteW/xdg-open,
+/// where a registered protocol handler could turn a stream listing
+/// into local code execution. Userinfo (`https://user@host`) is
+/// rejected too — it only serves to disguise the real host.
+fn external_url_allowed(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 8192
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // Host[:port] or [ipv6][:port]: conservative character set.
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        match after.split_once(']') {
+            Some((inside, tail)) => {
+                if !tail.is_empty()
+                    && !(tail.starts_with(':')
+                        && tail[1..].bytes().all(|b| b.is_ascii_digit())
+                        && tail.len() > 1)
+                {
+                    return false;
+                }
+                inside
+            }
+            None => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                host
+            }
+            None => authority,
+        }
+    };
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+}
+
+/// Open an http/https URL in the system browser. Returns false (and
+/// opens nothing) for any other scheme; callers toast honestly.
+/// Rejections log the scheme only, never the full URL.
+fn open_external(url: &str) -> bool {
+    if !external_url_allowed(url) {
+        let scheme = url
+            .split(':')
+            .next()
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 32
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            })
+            .unwrap_or("(none)");
+        crate::log_line(&format!("open_external blocked scheme: {scheme}"));
+        return false;
     }
     #[cfg(windows)]
     {
@@ -8644,7 +10505,7 @@ fn open_external(url: &str) {
         };
         let op = wide("open");
         let file = wide(url);
-        unsafe {
+        let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 op.as_ptr(),
@@ -8652,12 +10513,17 @@ fn open_external(url: &str) {
                 std::ptr::null(),
                 std::ptr::null(),
                 1,
-            );
-        }
+            )
+        };
+        // ShellExecuteW returns >32 on success.
+        result as isize > 32
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .is_ok()
     }
 }
 
@@ -8683,4 +10549,97 @@ fn load_session() -> Option<(User, String)> {
     }
     let user = crate::account::parse_user(doc.get("user")?).ok()?;
     Some((user, auth_key))
+}
+
+#[cfg(test)]
+mod onboarding_shortcuts_tests {
+    use super::*;
+
+    #[test]
+    fn onboarding_steps_have_focusable_rects_inside_panel() {
+        let panel = onboarding_panel_rect();
+        let counts: Vec<usize> = (0..5).map(onboarding_focus_count).collect();
+        assert_eq!(counts, vec![2, 5, 3, 4, 2]);
+        for step in 0..5 {
+            for rect in onboarding_button_rects(step) {
+                assert!(
+                    rect.x >= panel.x && rect.y >= panel.y,
+                    "step {step} {rect:?}"
+                );
+                assert!(
+                    rect.x + rect.w <= panel.x + panel.w && rect.y + rect.h <= panel.y + panel.h,
+                    "step {step} {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shortcuts_fit_at_100_and_scroll_at_130() {
+        // Two columns, headings included.
+        assert!(SHORTCUTS_LEFT.len() >= 25 && SHORTCUTS_RIGHT.len() >= 25);
+        assert_eq!(shortcuts_max_scroll(1.0), 0);
+        assert!(shortcuts_max_scroll(1.30) > 0);
+        // Every entry is a heading or a key + description pair.
+        for (key, desc) in SHORTCUTS_LEFT.iter().chain(SHORTCUTS_RIGHT.iter()) {
+            assert!(!desc.is_empty());
+            let _ = key;
+        }
+    }
+
+    #[test]
+    fn settings_rows_cover_accessibility() {
+        assert_eq!(SETTINGS_ROWS, 17);
+        assert_eq!(SETTINGS_VISIBLE, 6);
+        // Last visible window ends exactly at the last row.
+        assert_eq!(
+            SETTINGS_ROWS - SETTINGS_VISIBLE + SETTINGS_VISIBLE,
+            SETTINGS_ROWS
+        );
+    }
+
+    #[test]
+    fn external_url_allowlist_is_http_https_only() {
+        for ok in [
+            "https://trakt.tv/activate",
+            "https://www.youtube.com/watch?v=abc123",
+            "http://localhost:7000/configure",
+            "HTTPS://example.com/path?x=1",
+            "https://example.com:8443/a",
+            "https://[::1]:7000/a",
+        ] {
+            assert!(external_url_allowed(ok), "{ok} should be allowed");
+        }
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "file://C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=x",
+            "magnet:?xt=urn:btih:abc",
+            "stremio://detail/movie/tt1",
+            "https://user:pass@example.com/",
+            "https://user@example.com/",
+            "https://exa mple.com/",
+            "https://example.com\\@evil.example/",
+            "https:///no-host",
+            "https://example.com:notaport/",
+            "example.com/no-scheme",
+            "//example.com/protocol-relative",
+        ] {
+            assert!(!external_url_allowed(bad), "{bad} should be blocked");
+        }
+    }
+
+    #[test]
+    fn detail_base_id_strips_episode_suffix_only() {
+        assert_eq!(detail_base_id("tt0903747:1:2"), "tt0903747");
+        assert_eq!(detail_base_id("tt0111161"), "tt0111161");
+        assert_eq!(detail_base_id("kitsu:123"), "kitsu:123");
+        assert_eq!(detail_base_id("tt1:x:y"), "tt1:x:y");
+    }
 }

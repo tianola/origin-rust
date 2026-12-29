@@ -4,7 +4,7 @@ Origin Rust is an unofficial, GPL-3.0-only client that ships empty:
 no account, no keys, no bundled addons beyond the public Cinemeta
 catalog and WatchHub listings, no channel lists. This page states
 exactly what network traffic the app generates and what it stores,
-as of 0.6.0. If code and this page ever disagree, that is a bug —
+as of 0.8.0. If code and this page ever disagree, that is a bug —
 report it (privately if it leaks secrets, see SECURITY.md).
 
 ## No telemetry
@@ -12,13 +12,16 @@ report it (privately if it leaks secrets, see SECURITY.md).
 - **No analytics, no tracking, no crash reporting, no ads.** The app
   sends no usage data to the project or anyone else. There is no
   project server to send it to.
-- **Crash reports: opt-in design only, not implemented.** A future
-  version may offer to prepare a crash report *for the user to
-  review and send manually* (e.g. attach `origin-rust.log` to an
-  issue they open). Today nothing is collected or uploaded, and any
-  future version of this feature must be explicit opt-in per report,
-  with the exact contents shown before sending. Panics currently
-  land only in the local `origin-rust.log` beside the exe.
+- **Crash/support bundle: local only, manual sharing.** The app can
+  prepare a support bundle folder on your PC (app version, OS/GPU
+  strings, a secret-free settings summary, and the tail of
+  `origin-rust.log`). Emails, tokens, credential-looking values, URL
+  query strings and your Windows username are scrubbed automatically,
+  and the bundle's README tells you to read every file before
+  sharing. **Nothing is uploaded, ever**: there is no network code in
+  the bundle builder and no project server to send it to. You attach
+  it to an issue yourself, or you don't. Panics land only in the
+  local `origin-rust.log` beside the exe.
 - The project page (`site/`) is static HTML/CSS with no external
   assets, fonts, scripts or trackers.
 
@@ -91,3 +94,25 @@ screenshots.
 The app has no accounts of its own. Stremio, TMDB, Trakt and Xtream
 accounts are governed by those services' terms, including any age
 requirements.
+
+## Windows integration (opt-in only)
+
+- **Protocol handlers and autostart are off by default.** The
+  installer offers unchecked components to open `magnet:` and
+  `stremio:` links with Origin Rust and to start it at sign-in;
+  Settings offers the same toggles. Nothing registers itself, silent
+  updates never change these registrations, and uninstalling removes
+  them only if they still point at Origin Rust (another app's handler
+  is never touched). All registrations are per-user (`HKCU`); no
+  admin rights, no services.
+- A clicked `magnet:`/`stremio:` link is parsed and validated locally
+  before anything happens. A magnet then behaves like any torrent you
+  start yourself (peers/trackers see your IP and the infohash, as
+  described above); a `stremio:` addon link fetches that addon's
+  manifest, exactly like installing it by pasting the URL.
+- **Settings backup export** contains only non-secret settings (and
+  optionally addon names with query-stripped manifest URLs). Your
+  Stremio authKey/password, TMDB key, Trakt credentials, Xtream login
+  and addon transport URLs are never exported. Importing a backup
+  drops any secret-named fields found in the file instead of applying
+  them.

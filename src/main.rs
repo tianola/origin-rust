@@ -7,13 +7,28 @@
 //!   origin-rust                              interactive window
 //!   origin-rust --screenshot out.png         render Home, save PNG, exit
 //!   origin-rust --screenshot out.png --screen detail|player
+//!   origin-rust --screenshot out.png --screen onboarding --lang el
+//!   origin-rust --screenshot out.png --screen shortcuts
+//!   origin-rust --screenshot out.png --screen a11y --size 1280x720
+//!       (Settings accessibility rows; combine with --text-scale 130
+//!        --high-contrast, or ORIGIN_TEXT_SCALE / ORIGIN_HIGH_CONTRAST)
+//!   origin-rust --screenshot out.png --screen integration --size 1280x720
+//!       (Settings Windows-integration / backup rows 11-16)
+//!   origin-rust "magnet:?xt=urn:btih:…" | "stremio://…" | "https://…/manifest.json"
+//!       deep link from a protocol handler / browser: parsed and
+//!       validated by deeplink::parse, never passed to a shell.
+//!       Protocol handlers and autostart are registered only from
+//!       Settings (opt-in), never at startup or install time.
 
 mod account;
 mod addon;
 mod addons;
 mod app;
+mod backup;
 mod cast;
 mod clipboard;
+mod crashbundle;
+mod deeplink;
 mod discover;
 mod display;
 mod downloads;
@@ -34,6 +49,7 @@ mod torrent;
 mod ui;
 mod update;
 mod watchtogether;
+mod win_integration;
 
 use std::ffi::{c_char, c_void, CStr};
 use std::num::NonZeroU32;
@@ -426,7 +442,9 @@ fn gdi_blit(window: &Window, bits: *const u8, w: i32, h: i32) {
     }
 }
 
-#[derive(Debug, Clone)]
+// No Debug derive: a deep-link argument can carry addon config
+// secrets in its query string and must never land in a log line.
+#[derive(Clone)]
 struct Args {
     console: bool,
     screenshot: Option<String>,
@@ -436,6 +454,16 @@ struct Args {
     picker_shot: bool,
     buffering_shot: bool,
     cast_shot: bool,
+    onboarding_shot: bool,
+    shortcuts_shot: bool,
+    a11y_shot: bool,
+    integration_shot: bool,
+    /// First non-flag argument, already validated by
+    /// deeplink::parse (Err = hostile/invalid, toast only).
+    deeplink: Option<Result<deeplink::DeepLink, deeplink::DeepLinkError>>,
+    lang: Option<String>,
+    text_scale: Option<u32>,
+    high_contrast: bool,
     selftest_torrent: Option<String>,
     selftest_seconds: u64,
     selftest_dlna: bool,
@@ -474,6 +502,14 @@ fn parse_args() -> Args {
         picker_shot: false,
         buffering_shot: false,
         cast_shot: false,
+        onboarding_shot: false,
+        shortcuts_shot: false,
+        a11y_shot: false,
+        integration_shot: false,
+        deeplink: None,
+        lang: None,
+        text_scale: None,
+        high_contrast: false,
         selftest_torrent: None,
         selftest_seconds: 120,
         selftest_dlna: false,
@@ -509,13 +545,46 @@ fn parse_args() -> Args {
                     args.cast_shot = true;
                     args.screen = Screen::Player;
                 }
+                Some("onboarding") => {
+                    args.onboarding_shot = true;
+                    args.screen = Screen::Home;
+                }
+                Some("shortcuts") => {
+                    args.shortcuts_shot = true;
+                    args.screen = Screen::Home;
+                }
+                Some("a11y") => {
+                    args.a11y_shot = true;
+                    args.screen = Screen::Settings;
+                }
+                Some("integration") => {
+                    args.integration_shot = true;
+                    args.screen = Screen::Settings;
+                }
                 other => {
                     args.screen = other.map(parse_screen).unwrap_or(Screen::Home);
                 }
             },
-            "--start" => {
-                args.start_screen = it.next().as_deref().map(parse_screen);
+            "--start" => match it.next().as_deref() {
+                Some("onboarding") => args.onboarding_shot = true,
+                Some("shortcuts") => args.shortcuts_shot = true,
+                Some("a11y") => {
+                    args.a11y_shot = true;
+                    args.start_screen = Some(Screen::Settings);
+                }
+                Some("integration") => {
+                    args.integration_shot = true;
+                    args.start_screen = Some(Screen::Settings);
+                }
+                other => args.start_screen = other.map(parse_screen),
+            },
+            "--lang" => {
+                args.lang = it.next();
             }
+            "--text-scale" => {
+                args.text_scale = it.next().and_then(|v| v.parse().ok());
+            }
+            "--high-contrast" => args.high_contrast = true,
             "--size" => {
                 if let Some(v) = it.next() {
                     if let Some((w, h)) = v.split_once('x') {
@@ -550,11 +619,26 @@ fn parse_args() -> Args {
             }
             "--help" | "-h" => {
                 println!(
-                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|downloads|picker|buffering|anime|catalogue|livetv|foryou|watch|settings] [--start signin|home|downloads] [--size WxH] [--bench secs] [--selftest-torrent <magnet>] [--selftest-dlna] [--selftest-watchtogether] [--selftest-livetv <m3u-url-or-file>]"
+                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|downloads|picker|buffering|anime|catalogue|livetv|foryou|watch|settings|onboarding|shortcuts|a11y|integration] [--start signin|home|downloads|onboarding|shortcuts|a11y|integration] [--lang en|el] [--text-scale 100|115|130] [--high-contrast] [--size WxH] [--bench secs] [--selftest-torrent <magnet>] [--selftest-dlna] [--selftest-watchtogether] [--selftest-livetv <m3u-url-or-file>] [magnet:|stremio:|https://…/manifest.json deep link]"
                 );
                 std::process::exit(0);
             }
-            other => eprintln!("[origin-rust] ignoring unknown argument {other}"),
+            other if other.starts_with('-') => {
+                // Unknown flag: log a bounded prefix only.
+                let shown: String = other.chars().take(64).collect();
+                eprintln!("[origin-rust] ignoring unknown argument {shown}");
+            }
+            other => {
+                // Any non-flag argument is a deep link candidate
+                // (protocol handler / browser launch). Validate it
+                // now; the raw string is dropped here and never
+                // reaches a shell, the torrent engine, or a log.
+                if args.deeplink.is_none() {
+                    args.deeplink = Some(deeplink::parse(other));
+                } else {
+                    eprintln!("[origin-rust] ignoring extra link argument");
+                }
+            }
         }
     }
     args
@@ -594,8 +678,18 @@ struct Runner {
     gamepad_clock: Instant,
     pip_applied: bool,
     present: PresentMode,
+    /// Last known window scale factor + monitor identity, for
+    /// multi-monitor/DPI move handling and logging.
+    scale_factor: f64,
+    monitor_label: String,
     #[cfg(windows)]
     pbo: PboPresenter,
+    /// Tray icon, present only while the Settings toggle is on
+    /// (default off). Dropping it removes the icon.
+    #[cfg(windows)]
+    tray: Option<win_integration::TrayIcon>,
+    #[cfg(windows)]
+    tray_applied: bool,
 }
 
 extern "C" fn mpv_get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void {
@@ -605,6 +699,19 @@ extern "C" fn mpv_get_proc(ctx: *mut c_void, name: *const c_char) -> *mut c_void
     let display = unsafe { &*(ctx as *const glutin::display::Display) };
     let cname = unsafe { CStr::from_ptr(name) };
     display.get_proc_address(cname) as *mut c_void
+}
+
+fn monitor_label(window: &Window) -> String {
+    match window.current_monitor() {
+        Some(m) => format!(
+            "{} {}x{} scale={}",
+            m.name().unwrap_or_else(|| "monitor".into()),
+            m.size().width,
+            m.size().height,
+            m.scale_factor()
+        ),
+        None => "unknown".into(),
+    }
 }
 
 fn letterbox(win_w: u32, win_h: u32) -> (i32, i32, i32, i32) {
@@ -833,6 +940,17 @@ impl Runner {
             ));
         }
 
+        // CLI overrides feed the same env paths App::new already
+        // honours (ORIGIN_LANG / ORIGIN_TEXT_SCALE / ORIGIN_HIGH_CONTRAST).
+        if let Some(lang) = &self.args.lang {
+            std::env::set_var("ORIGIN_LANG", lang);
+        }
+        if let Some(pct) = self.args.text_scale {
+            std::env::set_var("ORIGIN_TEXT_SCALE", pct.to_string());
+        }
+        if self.args.high_contrast {
+            std::env::set_var("ORIGIN_HIGH_CONTRAST", "1");
+        }
         let (tx, rx) = mpsc::channel::<net::NetEvent>();
         let display_ptr = &*display as *const glutin::display::Display as *mut c_void;
         let mut app = App::new(tx, mpv_get_proc, display_ptr);
@@ -841,7 +959,35 @@ impl Runner {
         } else if let Ok(start) = std::env::var("ORIGIN_START_SCREEN") {
             app.screen = parse_screen(&start);
         }
+        if self.args.onboarding_shot {
+            app.show_onboarding_for_screenshot();
+        } else if self.args.screenshot.is_some() {
+            // Captures of other screens are never covered by the tour.
+            app.suppress_onboarding_for_screenshot();
+        }
+        if self.args.shortcuts_shot {
+            app.show_shortcuts_for_screenshot();
+        }
+        if self.args.a11y_shot {
+            app.prepare_a11y_screenshot();
+        }
+        if self.args.integration_shot {
+            app.prepare_integration_screenshot();
+        }
+        // Deep link launch: act once the app exists. Screenshot and
+        // bench runs ignore links (fixture captures stay inert).
+        if self.args.screenshot.is_none() && self.args.bench_secs.is_none() {
+            if let Some(result) = self.args.deeplink.clone() {
+                app.handle_deeplink(result);
+            }
+        }
 
+        self.scale_factor = window.scale_factor();
+        self.monitor_label = monitor_label(&window);
+        log_line(&format!(
+            "display monitor={} scale={}",
+            self.monitor_label, self.scale_factor
+        ));
         window.set_visible(true);
         window.focus_window();
         self.display = Some(display);
@@ -870,6 +1016,14 @@ impl Runner {
                 // network; the picker shot uses labelled mock choices.
                 if self.args.picker_shot {
                     self.app.as_mut().unwrap().seed_mock_picker();
+                    self.shot_stage = 2;
+                    return false;
+                }
+                if self.args.onboarding_shot
+                    || self.args.shortcuts_shot
+                    || self.args.a11y_shot
+                    || self.args.integration_shot
+                {
                     self.shot_stage = 2;
                     return false;
                 }
@@ -986,7 +1140,13 @@ impl Runner {
                 false
             }
             _ => {
-                let need = if self.args.picker_shot || self.args.buffering_shot {
+                let need = if self.args.picker_shot
+                    || self.args.buffering_shot
+                    || self.args.onboarding_shot
+                    || self.args.shortcuts_shot
+                    || self.args.a11y_shot
+                    || self.args.integration_shot
+                {
                     0
                 } else {
                     match self.args.screen {
@@ -1068,6 +1228,248 @@ impl Runner {
     }
 }
 
+#[cfg(windows)]
+impl Runner {
+    /// Create/remove the tray icon to match the Settings toggle
+    /// (default off; screenshot/bench/fixture never show one).
+    /// Creation failure is logged once per toggle, not retried
+    /// every frame.
+    fn sync_tray(&mut self) {
+        if tray_readd_requested() {
+            if let Some(tray) = &mut self.tray {
+                if let Err(e) = tray.readd() {
+                    log_line(&format!("tray re-add after explorer restart failed: {e}"));
+                }
+            }
+        }
+        let wanted = self.args.screenshot.is_none()
+            && self.args.bench_secs.is_none()
+            && self
+                .app
+                .as_ref()
+                .map(|a| a.tray_icon_wanted())
+                .unwrap_or(false);
+        if wanted == self.tray_applied {
+            return;
+        }
+        self.tray_applied = wanted;
+        if !wanted {
+            self.tray = None; // drop removes the icon
+            log_line("tray icon removed (setting off)");
+            return;
+        }
+        let hwnd = match self.gl.as_ref().and_then(|gl| {
+            gl.window
+                .window_handle()
+                .ok()
+                .and_then(|h| match h.as_raw() {
+                    raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                    _ => None,
+                })
+        }) {
+            Some(hwnd) => hwnd,
+            None => {
+                log_line("tray icon: no Win32 window handle yet");
+                self.tray_applied = false;
+                return;
+            }
+        };
+        install_tray_subclass(hwnd);
+        match win_integration::TrayIcon::new(hwnd, TRAY_CALLBACK_MSG, "Origin Rust") {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                log_line("tray icon added (setting on)");
+            }
+            Err(e) => log_line(&format!("tray icon failed: {e}")),
+        }
+    }
+}
+
+// ---- tray window-procedure subclass (Windows) -------------------------------
+//
+// winit owns the window procedure; the tray callback message
+// (WM_APP+1) would otherwise be swallowed by it. Subclassing once —
+// only when the user first enables the tray setting — intercepts
+// exactly that message plus TaskbarCreated (explorer restart) and
+// forwards everything else to winit's original procedure unchanged.
+// Show restores/focuses the window; right-click opens a native
+// Show/Quit menu; Quit posts WM_CLOSE so the normal winit
+// CloseRequested path (frame report, clean exit) runs.
+
+#[cfg(windows)]
+const TRAY_CALLBACK_MSG: u32 = 0x8000 + 1; // WM_APP + 1
+#[cfg(windows)]
+static TRAY_ORIG_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+#[cfg(windows)]
+static TRAY_TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+static TRAY_READD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn tray_readd_requested() -> bool {
+    TRAY_READD.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn install_tray_subclass(hwnd: isize) {
+    use std::sync::atomic::Ordering;
+    if TRAY_ORIG_WNDPROC.load(Ordering::SeqCst) != 0 {
+        return; // already subclassed; stays installed (inert without icon)
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new: isize) -> isize;
+        fn RegisterWindowMessageW(name: *const u16) -> u32;
+    }
+    unsafe {
+        let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TRAY_TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::SeqCst);
+        const GWLP_WNDPROC: i32 = -4;
+        let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, tray_wndproc as *const () as isize);
+        if orig != 0 {
+            TRAY_ORIG_WNDPROC.store(orig, Ordering::SeqCst);
+            log_line("tray window-procedure subclass installed");
+        } else {
+            log_line("tray subclass failed: SetWindowLongPtrW returned 0");
+        }
+    }
+}
+
+#[cfg(windows)]
+extern "system" fn tray_wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    use std::sync::atomic::Ordering;
+    if msg == TRAY_CALLBACK_MSG {
+        match win_integration::decode_tray_message(lparam) {
+            Some(win_integration::TrayAction::Show)
+            | Some(win_integration::TrayAction::MiddleClick) => tray_show_window(hwnd),
+            Some(win_integration::TrayAction::ContextMenu) => tray_show_menu(hwnd),
+            None => {}
+        }
+        return 0;
+    }
+    let taskbar_created = TRAY_TASKBAR_CREATED_MSG.load(Ordering::SeqCst);
+    if taskbar_created != 0 && msg == taskbar_created {
+        TRAY_READD.store(true, Ordering::SeqCst);
+        return 0;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn CallWindowProcW(
+            prev: isize,
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    let orig = TRAY_ORIG_WNDPROC.load(Ordering::SeqCst);
+    unsafe {
+        if orig != 0 {
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn tray_show_window(hwnd: isize) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+        // Same signature as hide_console's declaration.
+        fn ShowWindow(hwnd: *mut std::ffi::c_void, cmd: i32) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    unsafe {
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+        let cmd = if IsIconic(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(hwnd as *mut std::ffi::c_void, cmd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(windows)]
+fn tray_show_menu(hwnd: isize) {
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn CreatePopupMenu() -> isize;
+        fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: isize,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: isize,
+            rect: *const std::ffi::c_void,
+        ) -> i32;
+        fn DestroyMenu(menu: isize) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+    const ID_SHOW: usize = 1;
+    const ID_QUIT: usize = 2;
+    let lang = settings::Settings::load().language;
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return;
+        }
+        AppendMenuW(
+            menu,
+            0,
+            ID_SHOW,
+            wide(i18n::tr(&lang, "Show Origin")).as_ptr(),
+        );
+        AppendMenuW(menu, 0, ID_QUIT, wide(i18n::tr(&lang, "Quit")).as_ptr());
+        let mut point = Point { x: 0, y: 0 };
+        GetCursorPos(&mut point);
+        // Foreground dance so the menu dismisses on outside click.
+        SetForegroundWindow(hwnd);
+        const TPM_RETURNCMD: u32 = 0x0100;
+        const TPM_RIGHTBUTTON: u32 = 0x0002;
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        const WM_NULL: u32 = 0x0000;
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        match chosen as usize {
+            ID_SHOW => tray_show_window(hwnd),
+            ID_QUIT => {
+                const WM_CLOSE: u32 = 0x0010;
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl ApplicationHandler for Runner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gl.is_none() {
@@ -1091,6 +1493,71 @@ impl ApplicationHandler for Runner {
                             NonZeroU32::new(size.height).unwrap(),
                         );
                     }
+                }
+            }
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                // Dragged to a monitor with different DPI (or the DPI
+                // setting changed): keep the same logical size by
+                // requesting the scaled physical size, then let the
+                // normal Resized + per-frame surface-resize path
+                // re-present at the new size. Layout is a letterboxed
+                // 1920x1080 space, so nothing else needs rescaling;
+                // renderer targets resize from the viewport each frame.
+                let old = self.scale_factor;
+                log_line(&format!(
+                    "scale factor changed {old} -> {scale_factor} monitor={}",
+                    self.gl
+                        .as_ref()
+                        .map(|gl| monitor_label(&gl.window))
+                        .unwrap_or_default()
+                ));
+                self.scale_factor = scale_factor;
+                if self.args.screenshot.is_none() && !self.fullscreen && old > 0.0 {
+                    if let Some(gl) = &self.gl {
+                        let inner = gl.window.inner_size();
+                        let logical_w = inner.width as f64 / old;
+                        let logical_h = inner.height as f64 / old;
+                        let want = PhysicalSize::new(
+                            (logical_w * scale_factor).round().max(800.0) as u32,
+                            (logical_h * scale_factor).round().max(450.0) as u32,
+                        );
+                        if let Err(e) = inner_size_writer.request_inner_size(want) {
+                            log_line(&format!("scale resize request failed: {e}"));
+                        }
+                    }
+                }
+                if let Some(gl) = &self.gl {
+                    let size = gl.window.inner_size();
+                    if size.width > 0 && size.height > 0 {
+                        gl.surface.resize(
+                            &gl.context,
+                            NonZeroU32::new(size.width).unwrap(),
+                            NonZeroU32::new(size.height).unwrap(),
+                        );
+                    }
+                    gl.window.request_redraw();
+                }
+            }
+            WindowEvent::Moved(position) => {
+                // Monitor move without a DPI change still re-presents
+                // (per-frame surface resize + redraw); log only when
+                // the monitor identity actually changes.
+                if let Some(gl) = &self.gl {
+                    let label = monitor_label(&gl.window);
+                    if label != self.monitor_label {
+                        log_line(&format!(
+                            "moved to {label} at {},{} scale={}",
+                            position.x,
+                            position.y,
+                            gl.window.scale_factor()
+                        ));
+                        self.monitor_label = label;
+                        self.scale_factor = gl.window.scale_factor();
+                    }
+                    gl.window.request_redraw();
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -1421,6 +1888,8 @@ impl ApplicationHandler for Runner {
         // Phase 4: PiP — same window, always-on-top + small, restore
         // returns to maximized. Applied on state change only.
         let pip_wanted = self.app.as_ref().map(|a| a.pip_on).unwrap_or(false);
+        #[cfg(windows)]
+        self.sync_tray();
         if pip_wanted != self.pip_applied {
             self.pip_applied = pip_wanted;
             if let Some(gl) = &self.gl {
@@ -1699,10 +2168,20 @@ fn main() {
     if let Some(source) = &args.selftest_livetv {
         std::process::exit(selftest_livetv(source));
     }
+    // Never log raw argv: a deep link may carry addon config
+    // secrets. Kind only.
+    let deeplink_kind = match &args.deeplink {
+        Some(Ok(deeplink::DeepLink::Magnet(_))) => "magnet",
+        Some(Ok(deeplink::DeepLink::AddonInstall { .. })) => "addon-install",
+        Some(Ok(deeplink::DeepLink::Detail { .. })) => "detail",
+        Some(Err(_)) => "invalid",
+        None => "none",
+    };
     log_line(&format!(
-        "start version={} present={:?} args={args:?}",
+        "start version={} present={:?} deeplink={deeplink_kind} screenshot={}",
         env!("CARGO_PKG_VERSION"),
-        present_mode()
+        present_mode(),
+        args.screenshot.is_some()
     ));
     if !args.console && args.screenshot.is_none() && args.bench_secs.is_none() {
         hide_console();
@@ -1734,10 +2213,18 @@ fn main() {
         gamepad_clock: Instant::now(),
         pip_applied: false,
         present: present_mode(),
+        scale_factor: 1.0,
+        monitor_label: String::new(),
         #[cfg(windows)]
         pbo: PboPresenter::default(),
+        #[cfg(windows)]
+        tray: None,
+        #[cfg(windows)]
+        tray_applied: false,
     };
     event_loop.run_app(&mut runner).expect("run app");
+    #[cfg(windows)]
+    drop(runner.tray.take());
     drop(runner.app.take());
     drop(runner.renderer.take());
     drop(runner.gl.take());
