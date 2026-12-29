@@ -349,6 +349,27 @@ pub struct TrailerStream {
     pub title: String,
     #[serde(default, rename = "ytId")]
     pub yt_id: Option<String>,
+    /// Some meta addons give a directly playable trailer file; Cinemeta
+    /// in practice gives only ytId (preview then stays artwork — the
+    /// YouTube extraction route is not bundled, see phase2 notes).
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "infoHash")]
+    pub info_hash: Option<String>,
+    #[serde(default, rename = "fileIdx")]
+    pub file_idx: Option<i64>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+    #[serde(default, rename = "externalUrl")]
+    pub external_url: Option<String>,
+}
+
+impl TrailerStream {
+    pub fn direct_url(&self) -> Option<&str> {
+        self.url
+            .as_deref()
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -392,6 +413,9 @@ pub struct Stream {
     pub title: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Torrent tracker/DHT hints: "tracker:<url>" / "dht:<hash>".
+    #[serde(default)]
+    pub sources: Vec<String>,
     #[serde(default, rename = "behaviorHints")]
     pub behavior_hints: BehaviorHints,
     /// Subtitles embedded in the stream itself (listed before
@@ -462,6 +486,8 @@ pub struct BehaviorHints {
     pub filename: Option<String>,
     #[serde(default, rename = "notWebReady")]
     pub not_web_ready: bool,
+    #[serde(default, rename = "videoSize")]
+    pub video_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -489,6 +489,12 @@ impl Renderer {
         );
     }
 
+    /// Draw the mpv texture into a layout rect (card/billboard
+    /// preview), rounded corners via the SDF quad.
+    pub fn draw_video_rect(&mut self, tex: glow::Texture, rect: Rect, radius: f32, uv: [f32; 4]) {
+        self.quad(tex, rect, uv, [WHITE; 4], radius, MODE_TEXTURE, 0.0);
+    }
+
     /// Start a frame. `viewport` is (x, y, w, h) in window pixels
     /// (letterboxed 16:9 rect); layout space maps onto it. The scene is
     /// rendered into an offscreen target so glass elements can sample a

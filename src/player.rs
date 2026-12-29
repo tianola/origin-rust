@@ -416,6 +416,36 @@ impl Player {
         }
     }
 
+    pub fn volume(&self) -> f64 {
+        self.get_double("volume").unwrap_or(100.0)
+    }
+    pub fn set_volume(&self, v: f64) {
+        self.set_string("volume", &format!("{:.0}", v.clamp(0.0, 130.0)));
+    }
+    pub fn speed(&self) -> f64 {
+        self.get_double("speed").unwrap_or(1.0)
+    }
+    pub fn set_speed(&self, v: f64) {
+        self.set_string("speed", &format!("{:.2}", v.clamp(0.25, 3.0)));
+    }
+    pub fn set_muted(&self, muted: bool) {
+        self.set_string("mute", if muted { "yes" } else { "no" });
+    }
+    pub fn set_loop(&self, loop_: bool) {
+        self.set_string("loop-file", if loop_ { "inf" } else { "no" });
+    }
+    /// video-aspect-override: "-1" = auto, else "16:9" / "4:3" / "21:9".
+    pub fn set_aspect(&self, aspect: &str) {
+        self.set_string("video-aspect-override", aspect);
+    }
+    /// Cache buffering percentage 0..100 while paused-for-cache.
+    pub fn buffering_percent(&self) -> Option<f64> {
+        self.get_double("cache-buffering-state")
+    }
+    pub fn screenshot_to_file(&self, path: &str) -> Result<(), String> {
+        self.command(&["screenshot-to-file", path, "video"])
+    }
+
     pub fn idle(&self) -> bool {
         self.get_flag("idle-active").unwrap_or(false)
     }

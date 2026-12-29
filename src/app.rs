@@ -16,7 +16,12 @@ use crate::input::TextField;
 use crate::library::{Library, LibraryItem};
 use crate::net::{self, NetEvent, SyncBundle};
 use crate::ranking::{self, StreamClass, StreamFacts};
+use crate::cast::CastDevice;
+use crate::downloads::{
+    DirectOutcome, DirectProgress, DownloadItem, DownloadKind, DownloadState,
+};
 use crate::player::Player;
+use crate::torrent::{StartedTorrent, TorrentEngine, TorrentRequest, TorrentStatsView};
 use crate::text::FontWeight;
 use crate::ui::{Color, Rect, Renderer, Spring, BG, BLACK, WHITE};
 
@@ -42,6 +47,7 @@ pub enum Screen {
     Account,
     MyList,
     Addons,
+    Downloads,
 }
 
 /// Avatar hit area (draw + click share this; they must not drift).
@@ -51,8 +57,8 @@ const AVATAR_RECT: Rect = Rect::new(56.0, 20.0, 210.0, 72.0);
 enum ChoiceAction {
     Direct(String),
     External(String),
-    /// Torrent stream: listed honestly, engine arrives in Phase 2.
-    Torrent,
+    /// Torrent stream (Phase 2): plays through the librqbit engine.
+    Torrent(TorrentRequest),
     Test,
 }
 
@@ -93,6 +99,25 @@ impl Picker {
             .max_by_key(|(_, c)| c.score)
             .map(|(i, _)| i)
     }
+}
+
+/// Live torrent playback state (player screen).
+struct TorrentPlayback {
+    engine: std::sync::Arc<TorrentEngine>,
+    started: StartedTorrent,
+    stats: TorrentStatsView,
+    stats_clock: f32,
+    /// Seconds from pressing play to first decoded frame (measured).
+    first_frame_secs: Option<f32>,
+    play_clock: f32,
+    paused_by_user: bool,
+}
+
+/// A torrent that is still resolving metadata (buffering screen).
+struct TorrentPending {
+    gen: u64,
+    title: String,
+    started_at: std::time::Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -190,6 +215,38 @@ pub struct App {
     subs_overlay: bool,
     subs_focus: usize,
     progress_clock: f32,
+    // Phase 2: torrent / downloads / casting / previews / player polish
+    engine: Option<std::sync::Arc<TorrentEngine>>,
+    torrent_playback: Option<TorrentPlayback>,
+    torrent_pending: Option<TorrentPending>,
+    torrent_mock_stats: Option<TorrentStatsView>,
+    downloads: Vec<DownloadItem>,
+    downloads_focus: usize,
+    downloads_scroll: usize,
+    magnet_field: TextField,
+    download_handles: std::collections::HashMap<String, (std::sync::Arc<TorrentEngine>, StartedTorrent)>,
+    direct_progress: std::collections::HashMap<String, std::sync::Arc<DirectProgress>>,
+    download_speeds: std::collections::HashMap<String, (u64, f32, f64)>,
+    cast_overlay: bool,
+    cast_devices: Vec<CastDevice>,
+    cast_focus: usize,
+    cast_searching: bool,
+    cast_active: Option<CastDevice>,
+    cast_paused: bool,
+    player_url: String,
+    volume: f64,
+    speed: f64,
+    aspect_idx: usize,
+    preview_player: Option<Player>,
+    preview_url: Option<String>,
+    preview_meta_id: Option<String>,
+    preview_rect: Option<Rect>,
+    hover_since: f32,
+    hover_target: Option<(usize, usize)>,
+    billboard_since: f32,
+    billboard_id: Option<String>,
+    preview_cache: std::collections::HashMap<String, Option<String>>,
+    preview_requested: HashSet<String>,
 }
 
 impl App {
@@ -223,6 +280,11 @@ impl App {
         // Phase 1 state: local-first library/addons, DPAPI session.
         // Fixture mode (screenshots) never touches real data on disk.
         let fixture = std::env::var_os("ORIGIN_FIXTURE").is_some();
+        let downloads = if fixture {
+            Vec::new()
+        } else {
+            crate::downloads::load_items()
+        };
         let (library, mut addons, restored) = if fixture {
             (Library::default(), Addons::default(), None)
         } else {
@@ -329,6 +391,37 @@ impl App {
             subs_overlay: false,
             subs_focus: 0,
             progress_clock: 0.0,
+            engine: None,
+            torrent_playback: None,
+            torrent_pending: None,
+            torrent_mock_stats: None,
+            downloads,
+            downloads_focus: 0,
+            downloads_scroll: 0,
+            magnet_field: TextField::new(false, 4096),
+            download_handles: std::collections::HashMap::new(),
+            direct_progress: std::collections::HashMap::new(),
+            download_speeds: std::collections::HashMap::new(),
+            cast_overlay: false,
+            cast_devices: Vec::new(),
+            cast_focus: 0,
+            cast_searching: false,
+            cast_active: None,
+            cast_paused: false,
+            player_url: String::new(),
+            volume: 100.0,
+            speed: 1.0,
+            aspect_idx: 0,
+            preview_player: None,
+            preview_url: None,
+            preview_meta_id: None,
+            preview_rect: None,
+            hover_since: 0.0,
+            hover_target: None,
+            billboard_since: 0.0,
+            billboard_id: None,
+            preview_cache: std::collections::HashMap::new(),
+            preview_requested: HashSet::new(),
         };
         if fixture {
             app.seed_fixture();
@@ -360,7 +453,10 @@ impl App {
 
     /// True when a text field owns the keyboard (space types, etc.).
     pub fn text_input_active(&self) -> bool {
-        matches!(self.screen, Screen::Search | Screen::SignIn | Screen::Addons)
+        matches!(
+            self.screen,
+            Screen::Search | Screen::SignIn | Screen::Addons | Screen::Downloads
+        )
             && self.picker.is_none()
     }
 
@@ -548,6 +644,69 @@ impl App {
             desc("https://mock-subs.example/manifest.json", "com.example.mocksubs", "Mock Subtitles (fixture)", "1.4.2",
                  serde_json::json!(["subtitles"]), false, false),
         ];
+        // Phase 2 fixture: downloads list + torrent buffering stats.
+        let dl = |id: &str, title: &str, kind: DownloadKind, state: DownloadState, total: u64, done: u64| DownloadItem {
+            id: id.into(),
+            title: title.into(),
+            kind,
+            state,
+            info_hash: if kind == DownloadKind::Torrent {
+                "88594aaacbde40ef3e2510c47374ec0aa396c08e".into()
+            } else {
+                String::new()
+            },
+            file_idx: Some(0),
+            trackers: Vec::new(),
+            url: if kind == DownloadKind::Direct {
+                "https://mock.example/movie.mkv".into()
+            } else {
+                String::new()
+            },
+            dest_path: format!("/home/mock/Downloads/OriginRust/{title}"),
+            total_bytes: total,
+            downloaded_bytes: done,
+            error: None,
+            created_ms: 0,
+        };
+        self.downloads = vec![
+            dl("mock-1", "Big Buck Bunny 1080p (torrent)", DownloadKind::Torrent, DownloadState::Downloading, 276_000_000, 174_000_000),
+            dl("mock-2", "Sintel 1080p (direct)", DownloadKind::Direct, DownloadState::Paused, 888_000_000, 402_000_000),
+            dl("mock-3", "Tears of Steel 720p", DownloadKind::Torrent, DownloadState::Done, 640_000_000, 640_000_000),
+        ];
+        self.torrent_mock_stats = Some(TorrentStatsView {
+            state: "live".into(),
+            progress_bytes: 174_000_000,
+            total_bytes: 276_000_000,
+            file_progress_bytes: 174_000_000,
+            file_total_bytes: 276_000_000,
+            peers_live: 23,
+            peers_seeders: 18,
+            down_mib: 4.6,
+            up_mib: 0.4,
+            finished: false,
+            paused: false,
+            error: None,
+        });
+        self.cast_devices = vec![CastDevice {
+            name: "Living Room TV (mock)".into(),
+            location: "http://192.168.1.50:49152/description.xml".into(),
+            control_url: "http://192.168.1.50:49152/avt/control".into(),
+            ip: "192.168.1.50".into(),
+        }];
+    }
+
+    /// Screenshot helper: player screen with labelled mock torrent
+    /// buffering stats (no real swarm in fixture mode).
+    pub fn seed_mock_cast(&mut self) {
+        self.cast_overlay = true;
+        self.cast_searching = false;
+    }
+
+    pub fn seed_mock_buffering(&mut self) {
+        self.player_title = "Big Buck Bunny · 1080p torrent (MOCK)".into();
+        self.player_source = "Torrent · librqbit".into();
+        self.screen = Screen::Player;
+        self.chrome_idle = 0.0;
     }
 
     /// Screenshot helper: open the picker with labelled mock choices
@@ -563,7 +722,7 @@ impl App {
             let facts = StreamFacts {
                 class: Some(match &action {
                     ChoiceAction::Direct(_) => StreamClass::Direct,
-                    ChoiceAction::Torrent => StreamClass::Torrent,
+                    ChoiceAction::Torrent(_) => StreamClass::Torrent,
                     ChoiceAction::External(_) => StreamClass::External,
                     ChoiceAction::Test => StreamClass::Other,
                 }),
@@ -587,7 +746,7 @@ impl App {
             choice("Mock Streams", "Breaking.Bad.S01E01.2160p.WEB-DL HDR", ChoiceAction::Direct("https://mock.example/v2160.mkv".into()), 2160, Some(412), Some(6 * gb)),
             choice("Mock Streams", "Breaking.Bad.S01E01.1080p.WEB-DL", ChoiceAction::Direct("https://mock.example/v1080.mkv".into()), 1080, Some(1204), Some(2 * gb)),
             choice("Second Addon", "Breaking Bad 720p x264", ChoiceAction::Direct("https://mock.example/v720.mkv".into()), 720, Some(89), Some(gb / 2)),
-            choice("Torrent Addon", "Breaking.Bad.S01E01.1080p.BluRay", ChoiceAction::Torrent, 1080, Some(2310), Some(3 * gb)),
+            choice("Torrent Addon", "Breaking.Bad.S01E01.1080p.BluRay", ChoiceAction::Torrent(TorrentRequest { info_hash: "0123456789abcdef0123456789abcdef01234567".into(), file_idx: Some(0), trackers: Vec::new(), name: None, initial_peers: Vec::new() }), 1080, Some(2310), Some(3 * gb)),
             choice("WatchHub", "Netflix · provider page", ChoiceAction::External("https://mock.example/provider".into()), 0, None, None),
             choice("Origin", "Test stream (public sample, not this title)", ChoiceAction::Test, 0, None, None),
         ];
@@ -816,6 +975,32 @@ impl App {
                     }
                 }
             }
+            NetEvent::TorrentReady { gen, result } => self.on_torrent_ready(gen, result),
+            NetEvent::DownloadTorrentReady { id, result } => {
+                self.on_download_torrent_ready(id, result)
+            }
+            NetEvent::DirectDownloadDone { id, outcome } => {
+                self.on_direct_download_done(id, outcome)
+            }
+            NetEvent::CastDevices { gen, devices } => {
+                if gen == self.gen {
+                    self.cast_searching = false;
+                    self.cast_devices = devices;
+                    self.cast_focus = 0;
+                }
+            }
+            NetEvent::CastResult { result, .. } => match result {
+                Ok(msg) => self.toast(msg),
+                Err(e) => self.toast(e),
+            },
+            NetEvent::PreviewMeta { id, result } => {
+                let url = result.ok().and_then(|meta| {
+                    meta.trailer_streams
+                        .iter()
+                        .find_map(|t| t.direct_url().map(|u| u.to_string()))
+                });
+                self.preview_cache.insert(id, url);
+            }
             NetEvent::Image { url, result } => match result {
                 Ok(img) => {
                     renderer.upload_image(&url, img.width, img.height, &img.rgba);
@@ -996,11 +1181,9 @@ impl App {
                 open_external(&url);
                 self.toast(format!("Opened {} in your browser", choice.label));
             }
-            ChoiceAction::Torrent => {
-                self.toast(
-                    "Torrent stream — the torrent engine arrives in Phase 2, so this cannot play yet"
-                        .into(),
-                );
+            ChoiceAction::Torrent(req) => {
+                self.picker = None;
+                self.start_torrent_playback(&meta, episode, title, req, choice.label, subs);
             }
         }
     }
@@ -1025,6 +1208,8 @@ impl App {
         source: String,
         subtitles: Vec<(String, Subtitle)>,
     ) {
+        self.stop_preview();
+        self.player_url = url.to_string();
         self.player_title = title;
         self.player_source = source;
         self.player_backdrop = meta.background.clone();
@@ -1076,6 +1261,22 @@ impl App {
         }
     }
 
+    fn player_screenshot(&mut self) {
+        let dir = crate::torrent::downloads_dir().join("screenshots");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!(
+            "origin-{}.png",
+            crate::storage::now_epoch_ms()
+        ));
+        match &self.player {
+            Some(p) => match p.screenshot_to_file(&path.to_string_lossy()) {
+                Ok(()) => self.toast(format!("Screenshot saved to {}", path.display())),
+                Err(e) => self.toast(format!("Screenshot failed: {e}")),
+            },
+            None => self.toast("No player to screenshot".into()),
+        }
+    }
+
     /// Next episode after the one playing, when the meta has one.
     fn next_episode(&self) -> Option<Video> {
         let meta = self.player_meta.as_ref()?;
@@ -1088,6 +1289,855 @@ impl App {
         if let (Some(meta), Some(next)) = (self.player_meta.clone(), self.next_episode()) {
             self.record_progress(true);
             self.open_picker(meta, Some(&next));
+        }
+    }
+
+    // ---- Phase 2: torrent playback -----------------------------------
+
+    fn ensure_engine_async(
+        tx: Sender<NetEvent>,
+        gen: u64,
+        req: TorrentRequest,
+        output_dir: Option<std::path::PathBuf>,
+        download_id: Option<String>,
+    ) {
+        std::thread::spawn(move || {
+            let result = TorrentEngine::new().and_then(|engine| {
+                engine
+                    .start(&req, output_dir, false)
+                    .map(|started| crate::torrent::TorrentStartOutcome { engine, started })
+            });
+            match download_id {
+                Some(id) => {
+                    let _ = tx.send(NetEvent::DownloadTorrentReady { id, result });
+                }
+                None => {
+                    let _ = tx.send(NetEvent::TorrentReady { gen, result });
+                }
+            }
+        });
+    }
+
+    /// Play a torrent stream: player screen immediately (buffering
+    /// glass), engine resolves metadata on a worker, then libmpv
+    /// loads the local HTTP range URL.
+    fn start_torrent_playback(
+        &mut self,
+        meta: &Meta,
+        episode: Option<Video>,
+        title: String,
+        req: TorrentRequest,
+        label: String,
+        subtitles: Vec<(String, Subtitle)>,
+    ) {
+        self.stop_preview();
+        self.player_title = title.clone();
+        self.player_source = format!("Torrent · {label}");
+        self.player_backdrop = meta.background.clone();
+        self.player_meta = Some(meta.clone());
+        self.player_episode = episode;
+        self.player_subtitles = subtitles;
+        self.subs_overlay = false;
+        self.progress_clock = 0.0;
+        self.screen = Screen::Player;
+        self.chrome_idle = 0.0;
+        self.ensure_player();
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        let gen = self.next_gen();
+        self.torrent_pending = Some(TorrentPending {
+            gen,
+            title,
+            started_at: std::time::Instant::now(),
+        });
+        Self::ensure_engine_async(self.tx.clone(), gen, req, None, None);
+    }
+
+    fn ensure_player(&mut self) {
+        if self.player.is_none() && self.player_error.is_none() {
+            match Player::new(self.get_proc, self.get_proc_ctx) {
+                Ok(p) => {
+                    eprintln!("[origin-rust] libmpv loaded from {}", p.library_path);
+                    p.set_volume(self.volume);
+                    self.player = Some(p);
+                }
+                Err(e) => {
+                    eprintln!("[origin-rust] libmpv unavailable: {e}");
+                    self.player_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn on_torrent_ready(
+        &mut self,
+        gen: u64,
+        result: Result<crate::torrent::TorrentStartOutcome, String>,
+    ) {
+        let Some(pending) = &self.torrent_pending else {
+            return;
+        };
+        if pending.gen != gen {
+            return;
+        }
+        let elapsed = pending.started_at.elapsed().as_secs_f32();
+        self.torrent_pending = None;
+        match result {
+            Ok(outcome) => {
+                let crate::torrent::TorrentStartOutcome { engine, started } = outcome;
+                self.engine = Some(engine.clone());
+                let url = started.local_url.clone();
+                eprintln!(
+                    "[origin-rust] torrent ready hash={} file={} ({} bytes) metadata in {elapsed:.1}s",
+                    started.info_hash, started.file_name, started.file_len
+                );
+                self.torrent_playback = Some(TorrentPlayback {
+                    engine,
+                    started,
+                    stats: TorrentStatsView::default(),
+                    stats_clock: 1.0,
+                    first_frame_secs: None,
+                    play_clock: elapsed,
+                    paused_by_user: false,
+                });
+                // Resume position like direct streams.
+                let resume_secs = self
+                    .player_meta
+                    .as_ref()
+                    .and_then(|m| self.library.get(&m.id))
+                    .map(|i| i.time_offset_ms() as f64 / 1000.0)
+                    .filter(|secs| *secs > 30.0)
+                    .unwrap_or(0.0);
+                self.player_url = url.clone();
+                self.ensure_player();
+                if let Some(p) = &self.player {
+                    if let Err(e) = p.load_at(&url, resume_secs) {
+                        self.player_error = Some(format!("loadfile: {e}"));
+                    }
+                    p.set_paused(false);
+                    p.set_volume(self.volume);
+                    p.set_speed(self.speed);
+                }
+                self.toast("Torrent connected — buffering".into());
+            }
+            Err(e) => {
+                self.toast(format!("Torrent failed: {e}"));
+                eprintln!("[origin-rust] torrent failed: {e}");
+            }
+        }
+    }
+
+    /// Pause/resume the torrent itself (T key / buffering card).
+    fn toggle_torrent_pause(&mut self) {
+        let Some(tp) = &mut self.torrent_playback else {
+            return;
+        };
+        let engine = tp.engine.clone();
+        let handle = tp.started.handle.clone();
+        let now_paused = !tp.paused_by_user;
+        let tx = self.tx.clone();
+        let gen = self.gen;
+        std::thread::spawn(move || {
+            let r = if now_paused {
+                engine.pause(&handle)
+            } else {
+                engine.resume(&handle)
+            };
+            let _ = tx.send(NetEvent::CastResult {
+                gen,
+                result: r.map(|_| {
+                    if now_paused {
+                        "Torrent paused".to_string()
+                    } else {
+                        "Torrent resumed".to_string()
+                    }
+                }),
+            });
+        });
+        if let Some(tp) = &mut self.torrent_playback {
+            tp.paused_by_user = now_paused;
+        }
+        if let Some(p) = &self.player {
+            p.set_paused(now_paused);
+        }
+    }
+
+    /// Leaving the player: pause the torrent (cache kept for resume,
+    /// cap enforced), never delete silently.
+    fn leave_torrent_playback(&mut self) {
+        self.torrent_pending = None;
+        if let Some(tp) = self.torrent_playback.take() {
+            let engine = tp.engine.clone();
+            let handle = tp.started.handle.clone();
+            let hash = tp.started.info_hash.clone();
+            std::thread::spawn(move || {
+                let _ = engine.pause(&handle);
+                let protected: HashSet<String> = [hash].into_iter().collect();
+                let (before, evicted) = engine.enforce_cache(&protected);
+                if evicted > 0 {
+                    eprintln!(
+                        "[origin-rust] torrent cache {} over cap: evicted {evicted} old torrent(s)",
+                        crate::torrent::format_bytes(before)
+                    );
+                }
+            });
+        }
+    }
+
+    // ---- Phase 2: downloads -------------------------------------------
+
+    fn persist_downloads(&self) {
+        if !self.fixture {
+            crate::downloads::save_items(&self.downloads);
+        }
+    }
+
+    fn new_download_id(&self) -> String {
+        format!(
+            "dl-{}-{}",
+            crate::storage::now_epoch_ms(),
+            self.downloads.len()
+        )
+    }
+
+    /// D in the picker: download the focused choice.
+    fn download_choice(&mut self, idx: usize) {
+        let Some(picker) = &self.picker else { return };
+        let Some(choice) = picker.choices.get(idx).cloned() else {
+            return;
+        };
+        let title = picker.title.clone();
+        match choice.action {
+            ChoiceAction::Direct(url) => {
+                self.picker = None;
+                self.add_direct_download(title, url, &choice.label);
+            }
+            ChoiceAction::Test => {
+                self.picker = None;
+                self.add_direct_download(
+                    "Big Buck Bunny (public sample)".into(),
+                    TEST_STREAM.into(),
+                    "big-buck-bunny.m3u8",
+                );
+            }
+            ChoiceAction::Torrent(req) => {
+                self.picker = None;
+                self.add_torrent_download(title, req);
+            }
+            ChoiceAction::External(_) => {
+                self.toast("Provider pages cannot be downloaded".into());
+            }
+        }
+    }
+
+    fn add_direct_download(&mut self, title: String, url: String, label: &str) {
+        let dir = crate::torrent::downloads_dir();
+        let filename = crate::downloads::sanitize_filename(
+            label.rsplit(['/', '\\']).next().unwrap_or(label),
+        );
+        let filename = if filename.contains('.') {
+            filename
+        } else {
+            format!("{}.mkv", crate::downloads::sanitize_filename(&title))
+        };
+        let dest = crate::downloads::unique_dest(&dir, &filename);
+        let id = self.new_download_id();
+        self.downloads.insert(
+            0,
+            DownloadItem {
+                id: id.clone(),
+                title,
+                kind: DownloadKind::Direct,
+                state: DownloadState::Downloading,
+                info_hash: String::new(),
+                file_idx: None,
+                trackers: Vec::new(),
+                url,
+                dest_path: dest.to_string_lossy().into_owned(),
+                total_bytes: 0,
+                downloaded_bytes: 0,
+                error: None,
+                created_ms: crate::storage::now_epoch_ms(),
+            },
+        );
+        self.persist_downloads();
+        self.start_direct_worker(&id);
+        self.screen = Screen::Downloads;
+        self.toast("Download started".into());
+    }
+
+    fn start_direct_worker(&mut self, id: &str) {
+        let Some(item) = self.downloads.iter().find(|i| i.id == id).cloned() else {
+            return;
+        };
+        let progress = std::sync::Arc::new(DirectProgress::default());
+        self.direct_progress
+            .insert(id.to_string(), progress.clone());
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            let outcome = crate::downloads::run_direct_download(
+                &client,
+                &item.url,
+                std::path::Path::new(&item.dest_path),
+                &progress,
+            );
+            let _ = tx.send(NetEvent::DirectDownloadDone { id, outcome });
+        });
+    }
+
+    fn add_torrent_download(&mut self, title: String, req: TorrentRequest) {
+        if self
+            .downloads
+            .iter()
+            .any(|i| i.kind == DownloadKind::Torrent && i.info_hash == req.info_hash)
+        {
+            self.toast("That torrent is already in Downloads".into());
+            self.screen = Screen::Downloads;
+            return;
+        }
+        let id = self.new_download_id();
+        self.downloads.insert(
+            0,
+            DownloadItem {
+                id: id.clone(),
+                title,
+                kind: DownloadKind::Torrent,
+                state: DownloadState::Queued,
+                info_hash: req.info_hash.clone(),
+                file_idx: req.file_idx,
+                trackers: req.trackers.clone(),
+                url: String::new(),
+                dest_path: String::new(),
+                total_bytes: 0,
+                downloaded_bytes: 0,
+                error: None,
+                created_ms: crate::storage::now_epoch_ms(),
+            },
+        );
+        self.persist_downloads();
+        let dir = crate::torrent::downloads_dir();
+        Self::ensure_engine_async(self.tx.clone(), 0, req, Some(dir), Some(id));
+        self.screen = Screen::Downloads;
+        self.toast("Torrent download queued".into());
+    }
+
+    fn add_magnet_from_field(&mut self) {
+        let text = self.magnet_field.value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match TorrentRequest::from_magnet(&text) {
+            Ok(req) => {
+                let title = req
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("Torrent {}", &req.info_hash[..8]));
+                self.magnet_field.clear();
+                self.add_torrent_download(title, req);
+            }
+            Err(e) => self.toast(format!("Magnet: {e}")),
+        }
+    }
+
+    fn on_download_torrent_ready(
+        &mut self,
+        id: String,
+        result: Result<crate::torrent::TorrentStartOutcome, String>,
+    ) {
+        match result {
+            Ok(outcome) => {
+                let crate::torrent::TorrentStartOutcome { engine, started } = outcome;
+                self.engine = Some(engine.clone());
+                let dest = crate::torrent::downloads_dir()
+                    .join(&started.file_name)
+                    .to_string_lossy()
+                    .into_owned();
+                if let Some(item) = self.downloads.iter_mut().find(|i| i.id == id) {
+                    item.state = DownloadState::Downloading;
+                    item.total_bytes = started.file_len;
+                    item.dest_path = dest;
+                    item.error = None;
+                }
+                self.download_handles.insert(id, (engine, started));
+                self.persist_downloads();
+            }
+            Err(e) => {
+                if let Some(item) = self.downloads.iter_mut().find(|i| i.id == id) {
+                    item.state = DownloadState::Error;
+                    item.error = Some(e.clone());
+                }
+                self.persist_downloads();
+                self.toast(format!("Torrent download failed: {e}"));
+            }
+        }
+    }
+
+    fn on_direct_download_done(&mut self, id: String, outcome: DirectOutcome) {
+        self.direct_progress.remove(&id);
+        let mut toast = None;
+        if let Some(item) = self.downloads.iter_mut().find(|i| i.id == id) {
+            match outcome {
+                DirectOutcome::Done { total } => {
+                    item.state = DownloadState::Done;
+                    item.total_bytes = total;
+                    item.downloaded_bytes = total;
+                    item.error = None;
+                    toast = Some(format!("Downloaded {}", item.title));
+                }
+                DirectOutcome::Paused { downloaded, total } => {
+                    item.state = DownloadState::Paused;
+                    item.downloaded_bytes = downloaded;
+                    if total > 0 {
+                        item.total_bytes = total;
+                    }
+                }
+                DirectOutcome::Cancelled => {
+                    item.state = DownloadState::Paused;
+                }
+                DirectOutcome::Error(e) => {
+                    item.state = DownloadState::Error;
+                    item.error = Some(e);
+                }
+            }
+        }
+        self.persist_downloads();
+        if let Some(t) = toast {
+            self.toast(t);
+        }
+    }
+
+    /// Refresh live download progress from engine/direct counters.
+    /// Called from draw with a throttle; persists at most on change
+    /// of state (progress numbers persist on pause/done/leave).
+    fn refresh_downloads(&mut self, dt: f32) {
+        let mut changed_state = false;
+        for item in self.downloads.iter_mut() {
+            match item.kind {
+                DownloadKind::Torrent => {
+                    if let Some((engine, started)) = self.download_handles.get(&item.id) {
+                        let stats =
+                            engine.stats(&started.handle, started.file_id, started.file_len);
+                        item.downloaded_bytes = stats.file_progress_bytes;
+                        item.total_bytes = stats.file_total_bytes;
+                        if stats.finished && item.state != DownloadState::Done {
+                            item.state = DownloadState::Done;
+                            item.downloaded_bytes = item.total_bytes;
+                            changed_state = true;
+                        } else if stats.paused && item.state == DownloadState::Downloading {
+                            item.state = DownloadState::Paused;
+                        }
+                        if let Some(err) = stats.error {
+                            if item.state != DownloadState::Done {
+                                item.state = DownloadState::Error;
+                                item.error = Some(err);
+                                changed_state = true;
+                            }
+                        }
+                        // speed estimate
+                        let entry = self
+                            .download_speeds
+                            .entry(item.id.clone())
+                            .or_insert((item.downloaded_bytes, 0.0, 0.0));
+                        entry.1 += dt;
+                        if entry.1 >= 1.0 {
+                            let delta = item.downloaded_bytes.saturating_sub(entry.0);
+                            entry.2 = delta as f64 / entry.1 as f64 / 1048576.0;
+                            entry.0 = item.downloaded_bytes;
+                            entry.1 = 0.0;
+                        }
+                    }
+                }
+                DownloadKind::Direct => {
+                    if let Some(p) = self.direct_progress.get(&item.id) {
+                        item.downloaded_bytes =
+                            p.downloaded.load(std::sync::atomic::Ordering::Relaxed);
+                        let total = p.total.load(std::sync::atomic::Ordering::Relaxed);
+                        if total > 0 {
+                            item.total_bytes = total;
+                        }
+                        let entry = self
+                            .download_speeds
+                            .entry(item.id.clone())
+                            .or_insert((item.downloaded_bytes, 0.0, 0.0));
+                        entry.1 += dt;
+                        if entry.1 >= 1.0 {
+                            let delta = item.downloaded_bytes.saturating_sub(entry.0);
+                            entry.2 = delta as f64 / entry.1 as f64 / 1048576.0;
+                            entry.0 = item.downloaded_bytes;
+                            entry.1 = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        if changed_state {
+            self.persist_downloads();
+        }
+    }
+
+    fn download_toggle_pause(&mut self, idx: usize) {
+        let Some(item) = self.downloads.get(idx).cloned() else {
+            return;
+        };
+        match item.state {
+            DownloadState::Downloading | DownloadState::Queued => match item.kind {
+                DownloadKind::Direct => {
+                    if let Some(p) = self.direct_progress.get(&item.id) {
+                        p.pause.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.toast("Pausing download…".into());
+                }
+                DownloadKind::Torrent => {
+                    if let Some((engine, started)) = self.download_handles.get(&item.id) {
+                        let engine = engine.clone();
+                        let handle = started.handle.clone();
+                        std::thread::spawn(move || {
+                            let _ = engine.pause(&handle);
+                        });
+                    }
+                    if let Some(i) = self.downloads.iter_mut().find(|i| i.id == item.id) {
+                        i.state = DownloadState::Paused;
+                    }
+                    self.persist_downloads();
+                }
+            },
+            DownloadState::Paused | DownloadState::Error => match item.kind {
+                DownloadKind::Direct => {
+                    if let Some(i) = self.downloads.iter_mut().find(|i| i.id == item.id) {
+                        i.state = DownloadState::Downloading;
+                        i.error = None;
+                    }
+                    self.persist_downloads();
+                    self.start_direct_worker(&item.id);
+                }
+                DownloadKind::Torrent => {
+                    if let Some((engine, started)) = self.download_handles.get(&item.id) {
+                        let engine = engine.clone();
+                        let handle = started.handle.clone();
+                        std::thread::spawn(move || {
+                            let _ = engine.resume(&handle);
+                        });
+                        if let Some(i) = self.downloads.iter_mut().find(|i| i.id == item.id) {
+                            i.state = DownloadState::Downloading;
+                            i.error = None;
+                        }
+                        self.persist_downloads();
+                    } else {
+                        // After an app restart the handle is gone:
+                        // re-add from the persisted request.
+                        let req = TorrentRequest {
+                            info_hash: item.info_hash.clone(),
+                            file_idx: item.file_idx,
+                            trackers: item.trackers.clone(),
+                            name: Some(item.title.clone()),
+                            initial_peers: Vec::new(),
+                        };
+                        if let Some(i) = self.downloads.iter_mut().find(|i| i.id == item.id) {
+                            i.state = DownloadState::Queued;
+                            i.error = None;
+                        }
+                        self.persist_downloads();
+                        let dir = crate::torrent::downloads_dir();
+                        Self::ensure_engine_async(
+                            self.tx.clone(),
+                            0,
+                            req,
+                            Some(dir),
+                            Some(item.id.clone()),
+                        );
+                    }
+                }
+            },
+            DownloadState::Done => {
+                self.play_download(idx);
+            }
+        }
+    }
+
+    fn download_delete(&mut self, idx: usize) {
+        if idx >= self.downloads.len() {
+            return;
+        }
+        let item = self.downloads.remove(idx);
+        if let Some(p) = self.direct_progress.remove(&item.id) {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            p.pause.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some((engine, started)) = self.download_handles.remove(&item.id) {
+            let hash = started.info_hash.clone();
+            let handle = started.handle.clone();
+            std::thread::spawn(move || {
+                let _ = engine.remove(&handle, &hash, true);
+            });
+        } else if item.kind == DownloadKind::Direct && !item.dest_path.is_empty() {
+            let part = crate::downloads::part_path(std::path::Path::new(&item.dest_path));
+            let _ = std::fs::remove_file(part);
+            if item.state == DownloadState::Done {
+                let _ = std::fs::remove_file(&item.dest_path);
+            }
+        }
+        self.downloads_focus = self
+            .downloads_focus
+            .min(self.downloads.len().saturating_sub(1));
+        self.persist_downloads();
+        self.toast(format!("Deleted {}", item.title));
+    }
+
+    fn play_download(&mut self, idx: usize) {
+        let Some(item) = self.downloads.get(idx).cloned() else {
+            return;
+        };
+        if item.dest_path.is_empty() || !std::path::Path::new(&item.dest_path).exists() {
+            self.toast("File is not on disk yet".into());
+            return;
+        }
+        let meta = Meta {
+            id: format!("download:{}", item.id),
+            type_: "movie".into(),
+            name: item.title.clone(),
+            ..Default::default()
+        };
+        self.start_playback(
+            &meta,
+            None,
+            item.title.clone(),
+            &item.dest_path.clone(),
+            "Downloaded file".into(),
+            Vec::new(),
+        );
+    }
+
+    // ---- Phase 2: casting (DLNA) ---------------------------------------
+
+    fn open_cast_overlay(&mut self) {
+        self.cast_overlay = true;
+        self.cast_focus = 0;
+        if self.fixture {
+            return; // mock device already seeded
+        }
+        self.cast_searching = true;
+        let gen = self.next_gen();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let devices = crate::cast::discover(&client, std::time::Duration::from_secs(3));
+            let _ = tx.send(NetEvent::CastDevices { gen, devices });
+        });
+    }
+
+    fn cast_to(&mut self, idx: usize) {
+        let Some(device) = self.cast_devices.get(idx).cloned() else {
+            return;
+        };
+        // URL the renderer can reach: torrent -> LAN stream-server URL,
+        // direct -> the original URL, local file -> not castable yet.
+        let (url, mime) = if let Some(tp) = &self.torrent_playback {
+            match tp
+                .engine
+                .lan_url(&tp.started.info_hash, tp.started.file_id, &device.ip)
+            {
+                Some(u) => (
+                    u,
+                    crate::torrent::content_type_for(&tp.started.file_name).to_string(),
+                ),
+                None => {
+                    self.toast("Could not work out this PC's LAN address".into());
+                    return;
+                }
+            }
+        } else if self.player_url.starts_with("http://")
+            || self.player_url.starts_with("https://")
+        {
+            (
+                self.player_url.clone(),
+                crate::torrent::content_type_for(&self.player_url).to_string(),
+            )
+        } else {
+            self.toast("This source cannot be cast (local file)".into());
+            return;
+        };
+        let title = self.player_title.clone();
+        let name = device.name.clone();
+        self.cast_active = Some(device.clone());
+        self.cast_paused = false;
+        self.cast_overlay = false;
+        let gen = self.next_gen();
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = crate::cast::cast_play(&client, &device, &title, &url, &mime)
+                .map(|_| format!("Casting to {name}"));
+            let _ = tx.send(NetEvent::CastResult { gen, result });
+        });
+        self.toast("Casting…".into());
+    }
+
+    fn cast_control(&mut self, action: &str) {
+        let Some(device) = self.cast_active.clone() else {
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let gen = self.next_gen();
+        let action_owned = action.to_string();
+        std::thread::spawn(move || {
+            let action = action_owned;
+            let result = match action.as_str() {
+                "pause" => crate::cast::cast_pause(&client, &device)
+                    .map(|_| "Cast paused".to_string()),
+                "resume" => crate::cast::cast_resume(&client, &device)
+                    .map(|_| "Cast resumed".to_string()),
+                _ => crate::cast::cast_stop(&client, &device)
+                    .map(|_| "Cast stopped".to_string()),
+            };
+            let _ = tx.send(NetEvent::CastResult { gen, result });
+        });
+        match action {
+            "pause" => self.cast_paused = true,
+            "resume" => self.cast_paused = false,
+            _ => {
+                self.cast_active = None;
+                self.cast_paused = false;
+            }
+        }
+    }
+
+    // ---- Phase 2: previews on rest -------------------------------------
+    // Direct trailer URL from addon meta -> muted looping preview in
+    // the billboard / hovered card. ytId-only trailers (Cinemeta in
+    // practice) stay artwork: no YouTube extractor is bundled.
+
+    fn stop_preview(&mut self) {
+        if let Some(p) = &self.preview_player {
+            p.stop();
+        }
+        self.preview_url = None;
+        self.preview_meta_id = None;
+        self.preview_rect = None;
+    }
+
+    fn start_preview(&mut self, meta_id: &str, url: &str, rect: Rect) {
+        if self.preview_url.as_deref() == Some(url) {
+            self.preview_rect = Some(rect);
+            return;
+        }
+        if self.preview_player.is_none() {
+            match Player::new(self.get_proc, self.get_proc_ctx) {
+                Ok(p) => self.preview_player = Some(p),
+                Err(_) => return,
+            }
+        }
+        if let Some(p) = &self.preview_player {
+            p.set_muted(true);
+            p.set_loop(true);
+            let _ = p.load(url);
+            p.set_paused(false);
+        }
+        self.preview_url = Some(url.to_string());
+        self.preview_meta_id = Some(meta_id.to_string());
+        self.preview_rect = Some(rect);
+    }
+
+    /// Called every frame on Home: billboard rest (2.5 s) and card
+    /// hover rest (1.2 s) start a muted preview when the meta has a
+    /// direct trailer URL; otherwise nothing changes visually.
+    fn update_preview(&mut self, dt: f32) {
+        if self.screen != Screen::Home || self.picker.is_some() || self.fixture {
+            if self.preview_url.is_some() && self.screen != Screen::Home {
+                self.stop_preview();
+            }
+            return;
+        }
+        // Card hover rest wins over billboard.
+        if self.hover_card != self.hover_target {
+            self.hover_target = self.hover_card;
+            self.hover_since = 0.0;
+        } else {
+            self.hover_since += dt;
+        }
+        if let Some((row, col)) = self.hover_card {
+            if self.hover_since >= 1.2 {
+                if let Some(meta) = self.rows[row].metas.get(col).cloned() {
+                    let rect = self.card_rect(row, col);
+                    self.preview_for_meta(&meta, rect);
+                    return;
+                }
+            }
+            // Still resting / moving: keep an existing card preview
+            // only while the same card stays hovered.
+            if self.preview_meta_id.is_some()
+                && self.hover_card.is_some()
+                && self.hover_since < 1.2
+            {
+                return;
+            }
+        }
+        // Billboard rest.
+        let bb_id = self.billboard.as_ref().map(|m| m.id.clone());
+        if bb_id != self.billboard_id {
+            self.billboard_id = bb_id;
+            self.billboard_since = 0.0;
+            if self.hover_card.is_none() {
+                self.stop_preview();
+            }
+        } else {
+            self.billboard_since += dt;
+        }
+        if self.hover_card.is_none() && self.billboard_since >= 2.5 {
+            if let Some(meta) = self.billboard.clone() {
+                let rect = Rect::new(
+                    BILLBOARD.x,
+                    BILLBOARD.y - self.scroll_y.value,
+                    BILLBOARD.w,
+                    BILLBOARD.h,
+                );
+                if rect.y + rect.h > 0.0 && self.scroll_y.value < 400.0 {
+                    self.preview_for_meta(&meta, rect);
+                    return;
+                }
+            }
+        }
+        if self.hover_card.is_none() && self.billboard_since < 2.5 {
+            // keep waiting
+        }
+    }
+
+    fn preview_for_meta(&mut self, meta: &Meta, rect: Rect) {
+        // Trailer already in this meta object?
+        if let Some(url) = meta
+            .trailer_streams
+            .iter()
+            .find_map(|t| t.direct_url().map(|u| u.to_string()))
+        {
+            self.start_preview(&meta.id, &url, rect);
+            return;
+        }
+        match self.preview_cache.get(&meta.id) {
+            Some(Some(url)) => {
+                let url = url.clone();
+                self.start_preview(&meta.id, &url, rect);
+            }
+            Some(None) => {
+                // Known ytId-only / no trailer: artwork stays.
+                if self.preview_meta_id.as_deref() == Some(meta.id.as_str()) {
+                    self.stop_preview();
+                }
+            }
+            None => {
+                if self.preview_requested.insert(meta.id.clone())
+                    && !meta.type_.is_empty()
+                {
+                    net::fetch_preview_meta(
+                        self.client.clone(),
+                        self.tx.clone(),
+                        meta.type_.clone(),
+                        meta.id.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -1202,6 +2252,7 @@ impl App {
         match self.screen {
             Screen::Player => {
                 self.record_progress(true);
+                self.leave_torrent_playback();
                 if let Some(p) = &self.player {
                     p.stop();
                 }
@@ -1227,6 +2278,11 @@ impl App {
                 self.selected_tab = 0;
             }
             Screen::MyList => {
+                self.screen = Screen::Home;
+                self.selected_tab = 0;
+            }
+            Screen::Downloads => {
+                self.persist_downloads();
                 self.screen = Screen::Home;
                 self.selected_tab = 0;
             }
@@ -1264,6 +2320,26 @@ impl App {
                         self.activate_choice(idx);
                     }
                 }
+                Key::Char('d') | Key::Char('D') => {
+                    let idx = self.picker.as_ref().map(|p| p.focus).unwrap_or(0);
+                    self.download_choice(idx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.cast_overlay {
+            match key {
+                Key::Escape => self.cast_overlay = false,
+                Key::Up => self.cast_focus = self.cast_focus.saturating_sub(1),
+                Key::Down => {
+                    let max = self.cast_devices.len().saturating_sub(1);
+                    self.cast_focus = (self.cast_focus + 1).min(max);
+                }
+                Key::Enter | Key::Space => {
+                    let idx = self.cast_focus;
+                    self.cast_to(idx);
+                }
                 _ => {}
             }
             return;
@@ -1286,7 +2362,7 @@ impl App {
             Screen::Account => match key {
                 Key::Escape => self.back(),
                 Key::Up => self.account_focus = self.account_focus.saturating_sub(1),
-                Key::Down => self.account_focus = (self.account_focus + 1).min(2),
+                Key::Down => self.account_focus = (self.account_focus + 1).min(3),
                 Key::Enter | Key::Space => self.account_action(self.account_focus),
                 _ => {}
             },
@@ -1315,6 +2391,41 @@ impl App {
                 _ => {}
             },
             Screen::Addons => self.addons_key(key),
+            Screen::Downloads => match key {
+                Key::Escape => self.back(),
+                Key::Enter => {
+                    if self.magnet_field.value().trim().is_empty() {
+                        let idx = self.downloads_focus;
+                        self.download_toggle_pause(idx);
+                    } else {
+                        self.add_magnet_from_field();
+                    }
+                }
+                Key::Up => {
+                    self.downloads_focus = self.downloads_focus.saturating_sub(1);
+                    if self.downloads_focus < self.downloads_scroll {
+                        self.downloads_scroll = self.downloads_focus;
+                    }
+                }
+                Key::Down => {
+                    let max = self.downloads.len().saturating_sub(1);
+                    self.downloads_focus = (self.downloads_focus + 1).min(max);
+                    if self.downloads_focus >= self.downloads_scroll + 5 {
+                        self.downloads_scroll = self.downloads_focus + 1 - 5;
+                    }
+                }
+                Key::Delete => {
+                    let idx = self.downloads_focus;
+                    self.download_delete(idx);
+                }
+                Key::Char('p') | Key::Char('P') if self.magnet_field.is_empty() => {
+                    let idx = self.downloads_focus;
+                    self.download_toggle_pause(idx);
+                }
+                other => {
+                    Self::field_key(&mut self.magnet_field, &other);
+                }
+            },
             Screen::Search => match key {
                 Key::Escape => self.screen = Screen::Home,
                 Key::Backspace => {
@@ -1374,7 +2485,10 @@ impl App {
             Screen::Player => match key {
                 Key::Escape => self.back(),
                 Key::Space | Key::Enter => {
-                    if let Some(p) = &self.player {
+                    if self.cast_active.is_some() {
+                        let action = if self.cast_paused { "resume" } else { "pause" };
+                        self.cast_control(action);
+                    } else if let Some(p) = &self.player {
                         let paused = p.paused();
                         p.set_paused(!paused);
                     }
@@ -1415,6 +2529,59 @@ impl App {
                     } else {
                         self.toast("No next episode".into());
                     }
+                }
+                Key::Up => {
+                    self.volume = (self.volume + 5.0).min(130.0);
+                    if let Some(p) = &self.player {
+                        p.set_volume(self.volume);
+                    }
+                    self.toast(format!("Volume {:.0}%", self.volume));
+                }
+                Key::Down => {
+                    self.volume = (self.volume - 5.0).max(0.0);
+                    if let Some(p) = &self.player {
+                        p.set_volume(self.volume);
+                    }
+                    self.toast(format!("Volume {:.0}%", self.volume));
+                }
+                Key::Char('[') => {
+                    self.speed = (self.speed - 0.25).max(0.25);
+                    if let Some(p) = &self.player {
+                        p.set_speed(self.speed);
+                    }
+                    self.toast(format!("Speed {:.2}×", self.speed));
+                }
+                Key::Char(']') => {
+                    self.speed = (self.speed + 0.25).min(3.0);
+                    if let Some(p) = &self.player {
+                        p.set_speed(self.speed);
+                    }
+                    self.toast(format!("Speed {:.2}×", self.speed));
+                }
+                Key::Char('v') | Key::Char('V') => {
+                    const ASPECTS: [&str; 4] = ["-1", "16:9", "4:3", "21:9"];
+                    const LABELS: [&str; 4] = ["Auto", "16:9", "4:3", "21:9"];
+                    self.aspect_idx = (self.aspect_idx + 1) % ASPECTS.len();
+                    if let Some(p) = &self.player {
+                        p.set_aspect(ASPECTS[self.aspect_idx]);
+                    }
+                    self.toast(format!("Aspect {}", LABELS[self.aspect_idx]));
+                }
+                Key::Char('p') | Key::Char('P') => {
+                    self.player_screenshot();
+                }
+                Key::Char('t') | Key::Char('T') => {
+                    if self.torrent_playback.is_some() {
+                        self.toggle_torrent_pause();
+                    } else {
+                        self.toast("Not a torrent stream".into());
+                    }
+                }
+                Key::Char('g') | Key::Char('G') => {
+                    self.open_cast_overlay();
+                }
+                Key::Char('d') | Key::Char('D') => {
+                    self.screen = Screen::Downloads;
                 }
                 _ => {}
             },
@@ -1486,6 +2653,7 @@ impl App {
                 self.screen = Screen::MyList;
                 self.selected_tab = 5;
             }
+            2 => self.screen = Screen::Downloads,
             _ => self.sign_out(),
         }
     }
@@ -1645,6 +2813,17 @@ impl App {
 
     pub fn on_click(&mut self, x: f32, y: f32) {
         self.chrome_idle = 0.0;
+        if self.cast_overlay {
+            for i in 0..self.cast_devices.len().min(6) {
+                if cast_row_rect(i).contains(x, y) {
+                    self.cast_focus = i;
+                    self.cast_to(i);
+                    return;
+                }
+            }
+            self.cast_overlay = false;
+            return;
+        }
         if self.subs_overlay {
             for i in 0..self.player_subtitles.len().min(8) {
                 if subs_row_rect(i).contains(x, y) {
@@ -1718,7 +2897,7 @@ impl App {
                 }
             }
             Screen::Account => {
-                for i in 0..3 {
+                for i in 0..4 {
                     if account_row_rect(i).contains(x, y) {
                         self.account_focus = i;
                         self.account_action(i);
@@ -1752,6 +2931,33 @@ impl App {
                     }
                     if addon_remove_rect(vis).contains(x, y) {
                         self.remove_addon(i);
+                        return;
+                    }
+                }
+            }
+            Screen::Downloads => {
+                if magnet_add_button_rect().contains(x, y) {
+                    self.add_magnet_from_field();
+                    return;
+                }
+                let n = self.downloads.len();
+                for vis in 0..5 {
+                    let i = self.downloads_scroll + vis;
+                    if i >= n {
+                        break;
+                    }
+                    if download_action_rect(vis).contains(x, y) {
+                        self.downloads_focus = i;
+                        self.download_toggle_pause(i);
+                        return;
+                    }
+                    if download_delete_rect(vis).contains(x, y) {
+                        self.downloads_focus = i;
+                        self.download_delete(i);
+                        return;
+                    }
+                    if download_row_rect(vis).contains(x, y) {
+                        self.downloads_focus = i;
                         return;
                     }
                 }
@@ -1815,9 +3021,38 @@ impl App {
                         if let Some(m) = self.detail.clone() {
                             match i {
                                 0 => {
-                                    // trailer
-                                    if let Some(t) = m.trailer_streams.first() {
-                                        if let Some(yt) = &t.yt_id {
+                                    // trailer: direct file plays in-app,
+                                    // torrent trailer via the engine,
+                                    // ytId-only opens the browser (no
+                                    // YouTube extractor is bundled).
+                                    if let Some(t) = m.trailer_streams.first().cloned() {
+                                        if let Some(url) = t.direct_url().map(|u| u.to_string()) {
+                                            self.start_playback(
+                                                &m,
+                                                None,
+                                                format!("{} · Trailer", m.name),
+                                                &url,
+                                                "Trailer".into(),
+                                                Vec::new(),
+                                            );
+                                        } else if let Some(hash) = &t.info_hash {
+                                            match TorrentRequest::from_stream(
+                                                hash,
+                                                t.file_idx,
+                                                &t.sources,
+                                                None,
+                                            ) {
+                                                Ok(req) => self.start_torrent_playback(
+                                                    &m,
+                                                    None,
+                                                    format!("{} · Trailer", m.name),
+                                                    req,
+                                                    "Trailer".into(),
+                                                    Vec::new(),
+                                                ),
+                                                Err(e) => self.toast(e),
+                                            }
+                                        } else if let Some(yt) = &t.yt_id {
                                             open_external(&format!(
                                                 "https://www.youtube.com/watch?v={yt}"
                                             ));
@@ -1866,6 +3101,14 @@ impl App {
                         self.subs_overlay = true;
                         self.subs_focus = 0;
                     }
+                    return;
+                }
+                if cast_button_rect().contains(x, y) {
+                    self.open_cast_overlay();
+                    return;
+                }
+                if downloads_button_rect().contains(x, y) {
+                    self.screen = Screen::Downloads;
                     return;
                 }
                 let bar = self.progress_rect();
@@ -2020,6 +3263,34 @@ impl App {
                 self.record_progress(true);
             }
         }
+        self.update_preview(dt);
+        // Torrent stats refresh (2 Hz) + first-frame measurement.
+        if let Some(tp) = &mut self.torrent_playback {
+            tp.play_clock += dt;
+            tp.stats_clock += dt;
+            if tp.stats_clock >= 0.5 {
+                tp.stats_clock = 0.0;
+                tp.stats = tp
+                    .engine
+                    .stats(&tp.started.handle, tp.started.file_id, tp.started.file_len);
+            }
+            if tp.first_frame_secs.is_none() {
+                let playing = self
+                    .player
+                    .as_ref()
+                    .map(|p| p.duration().unwrap_or(0.0) > 0.0 && !p.buffering())
+                    .unwrap_or(false);
+                if playing {
+                    tp.first_frame_secs = Some(tp.play_clock);
+                    eprintln!(
+                        "[origin-rust] torrent first frame in {:.1}s ({} peers, {})",
+                        tp.play_clock,
+                        tp.stats.peers_live,
+                        crate::torrent::format_speed_mib(tp.stats.down_mib)
+                    );
+                }
+            }
+        }
         match self.screen {
             Screen::Home => {
                 renderer.begin(self.viewport, BG);
@@ -2050,6 +3321,12 @@ impl App {
                 self.draw_addons_scene(renderer);
                 renderer.composite();
                 self.draw_addons_glass(renderer, dt);
+            }
+            Screen::Downloads => {
+                renderer.begin(self.viewport, BG);
+                self.draw_downloads_scene(renderer);
+                renderer.composite();
+                self.draw_downloads_glass(renderer, dt);
             }
             Screen::Detail => {
                 renderer.begin(self.viewport, BG);
@@ -2082,6 +3359,9 @@ impl App {
         }
         if self.subs_overlay {
             self.draw_subs_overlay(renderer);
+        }
+        if self.cast_overlay {
+            self.draw_cast_overlay(renderer);
         }
         if self.fixture {
             let label = "MOCK DATA — screenshot fixture";
@@ -2292,7 +3572,7 @@ impl App {
     }
 
     fn draw_account_glass(&mut self, r: &mut Renderer, dt: f32) {
-        let panel = Rect::new(460.0, 180.0, 1000.0, 720.0);
+        let panel = Rect::new(460.0, 140.0, 1000.0, 800.0);
         r.glass(panel, 36.0, Color::rgba(16, 16, 22, 168));
         // avatar disc with initial
         let (email, initial) = match &self.user {
@@ -2340,6 +3620,7 @@ impl App {
         let rows = [
             ("Addons", "Install, remove and sync your addons"),
             ("My List", "Titles you saved, synced with Stremio"),
+            ("Downloads", "Torrent and direct downloads on this PC"),
             ("Sign out", "Remove the session from this PC"),
         ];
         for (i, (title, sub)) in rows.iter().enumerate() {
@@ -2579,6 +3860,303 @@ impl App {
         self.draw_top_bar_glass(r, dt);
     }
 
+    // ---- Phase 2 screens ----------------------------------------------
+
+    fn draw_downloads_scene(&mut self, r: &mut Renderer) {
+        self.draw_backdrop(r);
+        self.draw_top_bar_scene(r, true);
+        r.text("Downloads", MARGIN, 132.0, 44.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            &format!(
+                "Saved to {} · ↑↓ choose · Enter/P pause-resume · Del delete · Esc back",
+                crate::torrent::downloads_dir().display()
+            ),
+            MARGIN,
+            192.0,
+            24.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.62),
+            None,
+        );
+    }
+
+    fn draw_downloads_glass(&mut self, r: &mut Renderer, dt: f32) {
+        self.refresh_downloads(dt);
+        let items = self.downloads.clone();
+        if items.is_empty() {
+            r.text_lh(
+                "Nothing downloading yet.\nPress D on a stream in the picker, or paste a magnet link below.",
+                MARGIN,
+                320.0,
+                30.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.7),
+                Some(1300.0),
+                1.4,
+            );
+        }
+        for vis in 0..5 {
+            let i = self.downloads_scroll + vis;
+            let Some(item) = items.get(i) else { break };
+            let rect = download_row_rect(vis);
+            let focused = i == self.downloads_focus;
+            r.glass(
+                rect,
+                22.0,
+                Color::rgba(255, 255, 255, if focused { 44 } else { 24 }),
+            );
+            let title = r.ellipsize(&item.title, 30.0, FontWeight::SemiBold, rect.w - 700.0);
+            r.text(&title, rect.x + 36.0, rect.y + 14.0, 30.0, FontWeight::SemiBold, WHITE, None);
+            let speed = self
+                .download_speeds
+                .get(&item.id)
+                .map(|e| e.2)
+                .unwrap_or(0.0);
+            let mut sub = format!(
+                "{} · {} · {} of {}",
+                match item.kind {
+                    DownloadKind::Torrent => "Torrent",
+                    DownloadKind::Direct => "Direct",
+                },
+                item.state.label(),
+                crate::torrent::format_bytes(item.downloaded_bytes),
+                if item.total_bytes > 0 {
+                    crate::torrent::format_bytes(item.total_bytes)
+                } else {
+                    "…".into()
+                }
+            );
+            if item.state == DownloadState::Downloading && speed > 0.01 {
+                sub.push_str(&format!(" · {}", crate::torrent::format_speed_mib(speed)));
+            }
+            if let Some(err) = &item.error {
+                sub = format!("{} · {}", item.state.label(), err);
+            }
+            let sub = r.ellipsize(&sub, 23.0, FontWeight::Regular, rect.w - 700.0);
+            r.text(&sub, rect.x + 36.0, rect.y + 56.0, 23.0, FontWeight::Regular, WHITE.alpha(0.62), None);
+            // progress bar
+            let bar = Rect::new(rect.x + 36.0, rect.y + rect.h - 14.0, rect.w - 720.0, 5.0);
+            r.rect(bar, 2.5, WHITE.alpha(0.22));
+            let frac = item.fraction();
+            if frac > 0.0 {
+                r.rect(
+                    Rect::new(bar.x, bar.y, (bar.w * frac).max(5.0), bar.h),
+                    2.5,
+                    Color::rgb(74, 222, 128),
+                );
+            }
+            let pct = format!("{:.0}%", frac * 100.0);
+            r.text(&pct, rect.x + rect.w - 660.0, rect.y + 34.0, 26.0, FontWeight::SemiBold, WHITE.alpha(0.9), None);
+            // action + delete buttons
+            let action = download_action_rect(vis);
+            r.glass(action, 20.0, Color::rgba(255, 255, 255, 36));
+            let label = match item.state {
+                DownloadState::Downloading | DownloadState::Queued => "Pause",
+                DownloadState::Paused | DownloadState::Error => "Resume",
+                DownloadState::Done => "Play",
+            };
+            let w = r.text_width(label, 25.0, FontWeight::SemiBold);
+            r.text(label, action.x + (action.w - w) / 2.0, action.y + 17.0, 25.0, FontWeight::SemiBold, WHITE, None);
+            let del = download_delete_rect(vis);
+            r.glass(del, 20.0, Color::rgba(255, 255, 255, 22));
+            let w = r.text_width("Delete", 25.0, FontWeight::SemiBold);
+            r.text("Delete", del.x + (del.w - w) / 2.0, del.y + 17.0, 25.0, FontWeight::SemiBold, WHITE.alpha(0.85), None);
+        }
+        if items.len() > 5 {
+            r.text(
+                &format!("{} downloads · scroll for more", items.len()),
+                MARGIN,
+                812.0,
+                23.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.5),
+                None,
+            );
+        }
+        // magnet paste row
+        let field = self.magnet_field.clone();
+        self.draw_field(r, magnet_field_rect(), &field, "Paste a magnet link…", true);
+        let btn = magnet_add_button_rect();
+        r.glass(btn, 36.0, Color::rgba(74, 222, 128, 215));
+        let w = r.text_width("Add magnet", 29.0, FontWeight::SemiBold);
+        r.text("Add magnet", btn.x + (btn.w - w) / 2.0, btn.y + 21.0, 29.0, FontWeight::SemiBold, Color::rgb(12, 20, 14), None);
+        r.text(
+            "Torrent cache is capped (ORIGIN_TORRENT_CACHE_GB, default 20 GB); downloads are kept until you delete them.",
+            MARGIN,
+            968.0,
+            23.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.5),
+            None,
+        );
+        self.draw_top_bar_glass(r, dt);
+    }
+
+    fn draw_cast_overlay(&mut self, r: &mut Renderer) {
+        r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
+        let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
+        r.glass(panel, 28.0, Color::rgba(18, 18, 24, 175));
+        r.text("Cast · DLNA", panel.x + 48.0, panel.y + 40.0, 38.0, FontWeight::Bold, WHITE, None);
+        r.text(
+            if self.cast_searching {
+                "Searching your network for DLNA renderers…"
+            } else if self.cast_devices.is_empty() {
+                "No DLNA renderers found. Chromecast is not supported yet (see README)."
+            } else {
+                "↑↓ choose · Enter cast · Esc close"
+            },
+            panel.x + 48.0,
+            panel.y + 94.0,
+            23.0,
+            FontWeight::Regular,
+            WHITE.alpha(0.6),
+            None,
+        );
+        let devices = self.cast_devices.clone();
+        for (i, dev) in devices.iter().take(6).enumerate() {
+            let rect = cast_row_rect(i);
+            if i == self.cast_focus {
+                r.glass(rect, 16.0, Color::rgba(255, 255, 255, 46));
+            }
+            let name = r.ellipsize(&dev.name, 28.0, FontWeight::SemiBold, 460.0);
+            r.text(&name, rect.x + 28.0, rect.y + 14.0, 28.0, FontWeight::SemiBold, WHITE, None);
+            let w = r.text_width(&dev.ip, 23.0, FontWeight::Regular);
+            r.text(&dev.ip, rect.x + rect.w - 28.0 - w, rect.y + 17.0, 23.0, FontWeight::Regular, WHITE.alpha(0.6), None);
+        }
+        if let Some(active) = &self.cast_active {
+            r.text(
+                &format!(
+                    "Casting to {}{}",
+                    active.name,
+                    if self.cast_paused { " (paused)" } else { "" }
+                ),
+                panel.x + 48.0,
+                panel.y + panel.h - 52.0,
+                24.0,
+                FontWeight::Medium,
+                Color::rgb(74, 222, 128),
+                None,
+            );
+        }
+    }
+
+    /// Torrent buffering/stats glass card over the player.
+    fn draw_torrent_card(&mut self, r: &mut Renderer) {
+        let (stats, pending_secs) = if let Some(tp) = &self.torrent_playback {
+            (Some(tp.stats.clone()), None)
+        } else if let Some(p) = &self.torrent_pending {
+            (None, Some(p.started_at.elapsed().as_secs_f32()))
+        } else if self.fixture {
+            (self.torrent_mock_stats.clone(), None)
+        } else {
+            (None, None)
+        };
+        if stats.is_none() && pending_secs.is_none() {
+            return;
+        }
+        let card = Rect::new(510.0, 612.0, 900.0, 176.0);
+        r.glass(card, 26.0, Color::rgba(16, 16, 22, 168));
+        if let Some(secs) = pending_secs {
+            r.text(
+                "Connecting to torrent…",
+                card.x + 40.0,
+                card.y + 34.0,
+                32.0,
+                FontWeight::SemiBold,
+                WHITE,
+                None,
+            );
+            r.text(
+                &format!(
+                    "Finding peers and metadata · {secs:.0}s · Esc to cancel"
+                ),
+                card.x + 40.0,
+                card.y + 88.0,
+                25.0,
+                FontWeight::Regular,
+                WHITE.alpha(0.7),
+                None,
+            );
+            // indeterminate bar
+            let bar = Rect::new(card.x + 40.0, card.y + 132.0, card.w - 80.0, 6.0);
+            r.rect(bar, 3.0, WHITE.alpha(0.2));
+            let phase = (self.time * 0.35) % 1.0;
+            r.rect(
+                Rect::new(bar.x + bar.w * phase, bar.y, bar.w * 0.22, bar.h),
+                3.0,
+                Color::rgb(74, 222, 128),
+            );
+            return;
+        }
+        let stats = stats.unwrap();
+        let title = if stats.finished {
+            "Torrent · downloaded".to_string()
+        } else if stats.paused {
+            "Torrent · paused (T to resume)".to_string()
+        } else {
+            "Torrent · buffering".to_string()
+        };
+        r.text(&title, card.x + 40.0, card.y + 28.0, 30.0, FontWeight::SemiBold, WHITE, None);
+        let line = format!(
+            "{} peers ({} seeders) · ↓ {} · ↑ {} · {} / {}",
+            stats.peers_live,
+            stats.peers_seeders,
+            crate::torrent::format_speed_mib(stats.down_mib),
+            crate::torrent::format_speed_mib(stats.up_mib),
+            crate::torrent::format_bytes(stats.file_progress_bytes),
+            crate::torrent::format_bytes(stats.file_total_bytes),
+        );
+        let line = r.ellipsize(&line, 25.0, FontWeight::Regular, card.w - 80.0);
+        r.text(&line, card.x + 40.0, card.y + 78.0, 25.0, FontWeight::Regular, WHITE.alpha(0.75), None);
+        let bar = Rect::new(card.x + 40.0, card.y + 126.0, card.w - 80.0, 7.0);
+        r.rect(bar, 3.5, WHITE.alpha(0.22));
+        let frac = stats.fraction();
+        if frac > 0.0 {
+            r.rect(
+                Rect::new(bar.x, bar.y, (bar.w * frac).max(7.0), bar.h),
+                3.5,
+                Color::rgb(74, 222, 128),
+            );
+        }
+        let pct = format!("{:.0}%", frac * 100.0);
+        let w = r.text_width(&pct, 24.0, FontWeight::SemiBold);
+        r.text(&pct, card.x + card.w - 40.0 - w, card.y + 28.0, 24.0, FontWeight::SemiBold, WHITE.alpha(0.9), None);
+    }
+
+    /// Render the muted preview into `rect` when it belongs to
+    /// `meta_id` and a frame is ready. Cover-crop UV for the rect.
+    fn draw_preview_into(&mut self, r: &mut Renderer, rect: Rect, radius: f32, meta_id: &str) {
+        if self.preview_meta_id.as_deref() != Some(meta_id) {
+            return;
+        }
+        let Some(p) = &self.preview_player else { return };
+        if p.duration().unwrap_or(0.0) <= 0.0 {
+            return; // no frame yet: artwork stays
+        }
+        let (fbo, tex) = r.ensure_video_target(self.viewport.2, self.viewport.3);
+        r.flush();
+        p.render(self.viewport.2, self.viewport.3, fbo);
+        // mpv letterboxes 16:9-ish video into the viewport; cover-crop
+        // vertically for wider rects (billboard), horizontally for
+        // narrower ones.
+        let rect_aspect = rect.w / rect.h;
+        let video_aspect = 16.0 / 9.0;
+        let uv = if rect_aspect > video_aspect {
+            let keep = video_aspect / rect_aspect;
+            let inset = (1.0 - keep) / 2.0;
+            [0.0, 1.0 - inset, 1.0, inset]
+        } else {
+            let keep = rect_aspect / video_aspect;
+            let inset = (1.0 - keep) / 2.0;
+            [inset, 1.0, 1.0 - inset, 0.0]
+        };
+        r.draw_video_rect(tex, rect, radius, uv);
+        // "Preview" chip
+        let chip = Rect::new(rect.x + rect.w - 150.0, rect.y + 20.0, 128.0, 44.0);
+        r.rect(chip, 22.0, BLACK.alpha(0.55));
+        r.text("PREVIEW", chip.x + 22.0, chip.y + 12.0, 20.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
+    }
+
     fn draw_subs_overlay(&mut self, r: &mut Renderer) {
         r.rect(Rect::new(0.0, 0.0, 1920.0, 1080.0), 0.0, BLACK.alpha(0.45));
         let panel = Rect::new(560.0, 220.0, 800.0, 640.0);
@@ -2765,7 +4343,7 @@ impl App {
             let (badge, color) = match choice.action {
                 ChoiceAction::Direct(_) => ("PLAY", Color::rgb(74, 222, 128)),
                 ChoiceAction::External(_) => ("OPEN", Color::rgb(96, 165, 250)),
-                ChoiceAction::Torrent => ("TORRENT · PHASE 2", Color::rgb(251, 191, 36)),
+                ChoiceAction::Torrent(_) => ("TORRENT", Color::rgb(251, 191, 36)),
                 ChoiceAction::Test => ("SAMPLE", WHITE.alpha(0.6)),
             };
             let bw = r.text_width(badge, 20.0, FontWeight::SemiBold);
@@ -2795,7 +4373,7 @@ impl App {
             String::new()
         };
         r.text(
-            &format!("↑↓ choose · Enter play · B best pick · Esc close{more}"),
+            &format!("↑↓ choose · Enter play · D download · B best pick · Esc close{more}"),
             panel.x + 48.0,
             panel.y + panel.h - 44.0,
             22.0,
@@ -2990,6 +4568,7 @@ impl App {
         if let Some(bg) = &meta.background {
             r.image_cover(bg, bb, 22.0, 1.0);
         }
+        self.draw_preview_into(r, bb, 22.0, &meta.id.clone());
         // legibility gradients (left + bottom), clipped to the billboard
         r.gradient_h(
             Rect::new(bb.x, bb.y, 1180.0, bb.h),
@@ -3182,6 +4761,7 @@ impl App {
                     .as_ref()
                     .map(|url| r.image_cover(url, drawn, 18.0, 1.0))
                     .unwrap_or(false);
+                self.draw_preview_into(r, drawn, 18.0, &meta.id.clone());
                 if !has_img {
                     let title = r.ellipsize(&meta.name, 30.0, FontWeight::SemiBold, drawn.w - 40.0);
                     r.text(
@@ -3525,11 +5105,15 @@ impl App {
 
     fn draw_player_glass(&mut self, r: &mut Renderer) {
         let paused = self.player.as_ref().map(|p| p.paused()).unwrap_or(false);
-        let show_chrome = self.chrome_idle < 3.5 || paused || self.player.is_none();
+        let show_chrome = self.chrome_idle < 3.5
+            || paused
+            || self.player.is_none()
+            || self.torrent_pending.is_some()
+            || self.fixture;
         if !show_chrome {
             return;
         }
-        if self.player.is_none() {
+        if self.player.is_none() && !(self.fixture && self.torrent_mock_stats.is_some()) {
             let card = Rect::new(560.0, 380.0, 800.0, 320.0);
             r.glass(card, 24.0, Color::rgba(24, 24, 30, 120));
             r.text(
@@ -3607,6 +5191,14 @@ impl App {
                     WHITE.alpha(0.15 + 0.85 * (1.0 - phase)),
                 );
             }
+            let pct = self
+                .player
+                .as_ref()
+                .and_then(|p| p.buffering_percent())
+                .map(|v| format!("Buffering {:.0}%", v.clamp(0.0, 100.0)))
+                .unwrap_or_else(|| "Buffering…".into());
+            let w = r.text_width(&pct, 27.0, FontWeight::SemiBold);
+            r.text(&pct, 960.0 - w / 2.0, 606.0, 27.0, FontWeight::SemiBold, WHITE.alpha(0.92), None);
         } else if paused && self.player.is_some() {
             r.glass(
                 Rect::new(960.0 - 62.0, 540.0 - 62.0, 124.0, 124.0),
@@ -3629,10 +5221,41 @@ impl App {
         let bar = self.progress_rect();
         r.rect(bar, 3.0, WHITE.alpha(0.28));
         if dur > 0.0 {
+            // torrent downloaded fraction as a faint buffered range
+            let buffered_frac = self
+                .torrent_playback
+                .as_ref()
+                .map(|tp| tp.stats.fraction())
+                .or_else(|| {
+                    if self.fixture {
+                        self.torrent_mock_stats.as_ref().map(|s| s.fraction())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(bf) = buffered_frac {
+                r.rect(
+                    Rect::new(bar.x, bar.y, bar.w * bf, bar.h),
+                    3.0,
+                    Color::rgb(74, 222, 128).alpha(0.45),
+                );
+            }
             let frac = (pos / dur).clamp(0.0, 1.0) as f32;
             let played = Rect::new(bar.x, bar.y, (bar.w * frac).max(6.0), bar.h);
             r.rect(played, 3.0, WHITE);
             r.circle(bar.x + bar.w * frac, bar.y + 3.0, 10.0, WHITE);
+            // seek-bar hover time bubble
+            let hover = Rect::new(bar.x, bar.y - 26.0, bar.w, 58.0);
+            if hover.contains(self.mouse.0, self.mouse.1) {
+                let hfrac = ((self.mouse.0 - bar.x) / bar.w).clamp(0.0, 1.0);
+                let label = crate::player::format_time(hfrac as f64 * dur);
+                let lw = r.text_width(&label, 24.0, FontWeight::SemiBold);
+                let bx = (self.mouse.0 - lw / 2.0 - 18.0).clamp(48.0, 1920.0 - lw - 84.0);
+                let bubble = Rect::new(bx, bar.y - 72.0, lw + 36.0, 48.0);
+                r.glass(bubble, 20.0, Color::rgba(16, 16, 22, 180));
+                r.text(&label, bubble.x + 18.0, bubble.y + 12.0, 24.0, FontWeight::SemiBold, WHITE, None);
+                r.circle(bar.x + bar.w * hfrac, bar.y + 3.0, 7.0, WHITE.alpha(0.85));
+            }
         }
         // transport row
         let cy = 1018.0;
@@ -3690,7 +5313,30 @@ impl App {
             let w = r.text_width(&label, 25.0, FontWeight::SemiBold);
             r.text(&label, rect.x + (rect.w - w) / 2.0, rect.y + 16.0, 25.0, FontWeight::SemiBold, WHITE, None);
         }
-        let hint = "Space pause · ←/→ seek · A audio · S subs track · C addon subs · N next · Esc back";
+        for (rect, label) in [
+            (downloads_button_rect(), "Downloads".to_string()),
+            (
+                cast_button_rect(),
+                if self.cast_active.is_some() {
+                    "Casting".to_string()
+                } else {
+                    "Cast".to_string()
+                },
+            ),
+        ] {
+            r.glass(rect, 26.0, Color::rgba(255, 255, 255, 40));
+            let w = r.text_width(&label, 25.0, FontWeight::SemiBold);
+            r.text(&label, rect.x + (rect.w - w) / 2.0, rect.y + 16.0, 25.0, FontWeight::SemiBold, WHITE, None);
+        }
+        // volume / speed / aspect readout
+        const ASPECT_LABELS: [&str; 4] = ["Auto", "16:9", "4:3", "21:9"];
+        let readout = format!(
+            "Vol {:.0}% · {:.2}× · {}",
+            self.volume, self.speed, ASPECT_LABELS[self.aspect_idx]
+        );
+        r.text(&readout, 420.0, cy - 15.0, 24.0, FontWeight::Regular, WHITE.alpha(0.65), None);
+        self.draw_torrent_card(r);
+        let hint = "Space · ←/→ seek · ↑/↓ vol · [ ] speed · V aspect · P shot · T torrent · G cast · Esc";
         let hw = r.text_width(hint, 24.0, FontWeight::Regular);
         r.text(
             hint,
@@ -3769,7 +5415,7 @@ fn signin_button_rect() -> Rect {
 }
 
 fn account_row_rect(i: usize) -> Rect {
-    Rect::new(524.0, 384.0 + i as f32 * 128.0, 872.0, 112.0)
+    Rect::new(524.0, 372.0 + i as f32 * 116.0, 872.0, 104.0)
 }
 
 fn addon_row_rect(vis: usize) -> Rect {
@@ -3798,6 +5444,32 @@ fn next_episode_rect() -> Rect {
 }
 fn subs_button_rect() -> Rect {
     Rect::new(1150.0, 836.0, 160.0, 60.0)
+}
+fn download_row_rect(vis: usize) -> Rect {
+    Rect::new(MARGIN, 252.0 + vis as f32 * 112.0, 1824.0, 100.0)
+}
+fn download_action_rect(vis: usize) -> Rect {
+    let row = download_row_rect(vis);
+    Rect::new(row.x + row.w - 420.0, row.y + 22.0, 190.0, 56.0)
+}
+fn download_delete_rect(vis: usize) -> Rect {
+    let row = download_row_rect(vis);
+    Rect::new(row.x + row.w - 210.0, row.y + 22.0, 160.0, 56.0)
+}
+fn magnet_field_rect() -> Rect {
+    Rect::new(MARGIN, 852.0, 1460.0, 72.0)
+}
+fn magnet_add_button_rect() -> Rect {
+    Rect::new(1540.0, 852.0, 332.0, 72.0)
+}
+fn cast_row_rect(i: usize) -> Rect {
+    Rect::new(608.0, 352.0 + i as f32 * 64.0, 704.0, 56.0)
+}
+fn cast_button_rect() -> Rect {
+    Rect::new(970.0, 836.0, 160.0, 60.0)
+}
+fn downloads_button_rect() -> Rect {
+    Rect::new(790.0, 836.0, 160.0, 60.0)
 }
 fn subs_row_rect(i: usize) -> Rect {
     Rect::new(608.0, 352.0 + i as f32 * 64.0, 704.0, 56.0)
@@ -3837,15 +5509,19 @@ fn choice_from(source: &str, st: &Stream) -> Option<StreamChoice> {
             score,
             embedded_subtitles: embedded,
         })
-    } else if st.info_hash.is_some() {
+    } else if let Some(hash) = &st.info_hash {
+        let req = TorrentRequest::from_stream(
+            hash,
+            st.file_idx,
+            &st.sources,
+            st.behavior_hints.filename.clone(),
+        )
+        .ok()?;
         Some(StreamChoice {
             label: st.label().to_string(),
-            sub: format!(
-                "{} · torrent engine arrives in Phase 2",
-                ranking::explain(&facts)
-            ),
+            sub: format!("{} · torrent · D downloads", ranking::explain(&facts)),
             source: source.to_string(),
-            action: ChoiceAction::Torrent,
+            action: ChoiceAction::Torrent(req),
             facts,
             score,
             embedded_subtitles: embedded,

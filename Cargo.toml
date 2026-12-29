@@ -1,6 +1,6 @@
 [package]
 name = "origin-rust"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Origin reimplemented in Rust (unofficial Stremio Origin / betterstremio Origin proof)"
@@ -19,6 +19,16 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 winit = "0.30.13"
+# Phase 2 torrent engine. default-features=false + no rust-tls/default-tls:
+# those select sha1-ring, which despite the name is aws-lc-rs (needs NASM,
+# does not cross-compile to windows-gnu here — spike-proven). The
+# sha1-crypto-hash backend uses BCrypt on Windows / OpenSSL on Linux and
+# cross-compiles with llvm-mingw; selected via the two direct deps below.
+# reqwest keeps rustls-no-provider with the ring provider installed.
+librqbit = { version = "9.1.0", default-features = false }
+librqbit-core = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+librqbit-sha1-wrapper = { version = "9.1.0", default-features = false, features = ["sha1-crypto-hash"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "io-util", "fs", "net", "sync"] }
 
 [profile.release]
 opt-level = 3

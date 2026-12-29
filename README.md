@@ -20,7 +20,7 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — 0.3.0, honestly
+## Status — 0.4.0, honestly
 
 What works today (verified, see "Verification" below):
 
@@ -62,16 +62,44 @@ What works today (verified, see "Verification" below):
   timeout, capability-filtered by type/idPrefix, grouped and labelled
   by addon), ranked by a transparent heuristic (direct play first,
   then quality/HDR/seeders/size parsed from addon text) with a
-  ★ Best pick banner (`B` plays it). Torrent streams are labelled
-  TORRENT · PHASE 2 and explain themselves instead of dead-clicking.
+  ★ Best pick banner (`B` plays it). Torrent streams play through
+  the built-in engine (below); `D` downloads the focused stream.
   Episode results land correctly (generation + request-id guard).
   Subtitle addons are queried too: press `C` while playing to pick a
   subtitle (embedded stream subtitles listed first). Next-episode
   button/`N` when the series meta has a next episode. Skip-intro has
   no data source yet — blocker, not faked.
   `ORIGIN_STREAM_ADDON` still works as a labelled local dev seed.
-- **Player tracks**: `A` cycles audio, `S` cycles subtitles
-  (including off), with a glass toast naming the track.
+- **Torrent engine** (Phase 2): pure-Rust **librqbit 9.1.0**.
+  Torrent streams (`infoHash`/`fileIdx`/`sources`) and pasted magnets
+  stream to libmpv through a local HTTP Range server (token-guarded,
+  206/416/HEAD) while downloading; glass buffering card shows
+  peers/seeders/↓/↑/progress, `T` pauses/resumes the torrent.
+  File selection: explicit `fileIdx`, else largest video file.
+  Streaming cache is capped (default 20 GB,
+  `ORIGIN_TORRENT_CACHE_GB`), oldest-first eviction, playing files
+  protected; leaving the player pauses and keeps the cache.
+- **Downloads**: picker `D` or a pasted magnet downloads torrent or
+  direct streams to `~/Downloads/OriginRust`
+  (`ORIGIN_DOWNLOAD_DIR` overrides). Downloads screen (account menu,
+  player button) lists progress/speed with pause/resume/delete/play;
+  direct downloads resume via HTTP Range; the list persists
+  DPAPI-protected (URLs can embed tokens) and reopens paused.
+- **Casting (DLNA)**: player `G`/Cast button discovers UPnP
+  MediaRenderers (SSDP) and casts via SOAP AVTransport
+  (torrent = LAN stream-server URL, direct = original URL; Space
+  pauses/resumes the renderer). **Chromecast is not implemented**
+  (CASTv2 needs Google receiver app registration; the only Rust
+  crate is unmaintained) — documented blocker, never faked.
+- **Previews**: when a meta addon provides a direct trailer URL, a
+  muted looping preview plays in the billboard (2.5 s rest) and the
+  hovered card (1.2 s rest). Cinemeta trailers are YouTube ids only,
+  so with Cinemeta alone the artwork stays and the detail Trailer
+  circle opens YouTube (torrent/direct trailers play in-app).
+- **Player polish**: buffering spinner + cache %, seek-bar hover
+  time, torrent buffered-range tint, volume (↑/↓), speed (`[` `]`),
+  aspect (`V`), screenshot (`P`, to Downloads/OriginRust/screenshots),
+  `A`/`S` audio/subtitle cycling with glass toasts.
 - **Offline honesty**: no connection shows a "No connection" billboard
   with a glass Retry button; addon timeouts say so; missing libmpv
   shows an explanatory card; panics land in `origin-rust.log`.
@@ -109,8 +137,7 @@ What works today (verified, see "Verification" below):
 
 What does **not** work yet (roadmap, in order):
 
-1. Torrent engine (Phase 2) — torrent streams are listed and ranked
-   but cannot play yet. Downloads and casting come with it.
+1. Chromecast casting (DLNA works); see above.
 2. Profiles with PIN: Stremio server-profile API is undocumented
    (main profile only for now); device-local profiles are planned
    only once they cannot mislead sync. QR/link sign-in, register,
@@ -144,6 +171,9 @@ space. This port mirrors that instead of embedding a web view:
 | `src/input.rs` / `src/clipboard.rs` | text fields (masked, paste) + clipboard read |
 | `src/net.rs` | reqwest (blocking, rustls) fetching; image download/decode/downscale + disk cache |
 | `src/player.rs` | hand-written libmpv FFI via `libloading`; render API into the default framebuffer under the UI |
+| `src/torrent.rs` | librqbit engine, HTTP Range stream server, cache cap/eviction, magnet/file-selection helpers |
+| `src/downloads.rs` | download list model/persistence, direct-download worker with Range resume |
+| `src/cast.rs` | DLNA/UPnP discovery (SSDP) + SOAP AVTransport control |
 
 ### Why this stack
 
@@ -214,10 +244,24 @@ yet. `ORIGIN_PRESENT=pbo|gdi|swap` also work; the chosen mode is
 logged to `origin-rust.log`. The exe is unsigned, so SmartScreen will warn on
 first run (More info -> Run anyway; verify the SHA-256). Nothing is
 installed — it is a portable folder. Release zip:
-`origin-rust_0.3.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
+`origin-rust_0.4.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
 DLLs, fonts, licences, README) with a `.sha256` sidecar.
 
 ## Verification
+
+29/12/2026 (0.4.0, Phase 2 playback): `cargo test --release` 41/41
+(+ magnet parse, file selection, cache-cap eviction, range parsing,
+download sanitize/resume state, DLNA SSDP/description/SOAP against a
+mock renderer). Legal torrent end-to-end (Big Buck Bunny, CC-BY):
+on the Windows PC `--selftest-torrent <magnet>` resolved metadata in
+2.0 s, first HTTP byte 0.05 s, 206 range, 4 peers/4 seeders,
+13.6 MiB/s, pause/resume OK; the build VM blocks UDP egress, so
+there `--selftest-torrent-local <file>` seeds locally and streams
+through the same engine/server (metadata 0.1 s, 206, 1 peer).
+Fixture screenshots inspected:
+`screenshots/verify-{downloads,buffering,picker,account,cast}-0.4.0.png`
++ `windows-downloads-0.4.0.png` from the PC. Windows PE32+ x64;
+imports are system DLLs only (bcrypt = crypto-hash SHA-1 backend).
 
 29/12/2026 (0.3.0, Phase 1 account+addons): `cargo test --release`
 29/29 (login/envelope parse, datastore meta/merge/read-back,

@@ -12,7 +12,9 @@ mod account;
 mod addon;
 mod addons;
 mod app;
+mod cast;
 mod clipboard;
+mod downloads;
 mod input;
 mod library;
 mod net;
@@ -21,6 +23,7 @@ mod ranking;
 mod session;
 mod storage;
 mod text;
+mod torrent;
 mod ui;
 
 use std::ffi::{c_char, c_void, CStr};
@@ -410,6 +413,11 @@ struct Args {
     screen: Screen,
     start_screen: Option<Screen>,
     picker_shot: bool,
+    buffering_shot: bool,
+    cast_shot: bool,
+    selftest_torrent: Option<String>,
+    selftest_seconds: u64,
+    selftest_dlna: bool,
     width: u32,
     height: u32,
 }
@@ -423,6 +431,7 @@ fn parse_screen(name: &str) -> Screen {
         "account" => Screen::Account,
         "mylist" => Screen::MyList,
         "addons" => Screen::Addons,
+        "downloads" => Screen::Downloads,
         _ => Screen::Home,
     }
 }
@@ -435,6 +444,11 @@ fn parse_args() -> Args {
         screen: Screen::Home,
         start_screen: None,
         picker_shot: false,
+        buffering_shot: false,
+        cast_shot: false,
+        selftest_torrent: None,
+        selftest_seconds: 120,
+        selftest_dlna: false,
         width: 1600,
         height: 900,
     };
@@ -456,6 +470,15 @@ fn parse_args() -> Args {
                     args.picker_shot = true;
                     args.screen = Screen::Home;
                 }
+                Some("buffering") => {
+                    args.buffering_shot = true;
+                    args.screen = Screen::Player;
+                }
+                Some("cast") => {
+                    args.buffering_shot = true;
+                    args.cast_shot = true;
+                    args.screen = Screen::Player;
+                }
                 other => {
                     args.screen = other.map(parse_screen).unwrap_or(Screen::Home);
                 }
@@ -472,9 +495,24 @@ fn parse_args() -> Args {
                 }
             }
             "--console" => args.console = true,
+            "--selftest-torrent" => {
+                args.selftest_torrent = it.next();
+                args.console = true;
+            }
+            "--selftest-seconds" => {
+                args.selftest_seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(120);
+            }
+            "--selftest-torrent-local" => {
+                args.selftest_torrent = it.next().map(|f| format!("local:{f}"));
+                args.console = true;
+            }
+            "--selftest-dlna" => {
+                args.selftest_dlna = true;
+                args.console = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|picker] [--start signin|home] [--size WxH] [--bench secs]"
+                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|downloads|picker|buffering] [--start signin|home|downloads] [--size WxH] [--bench secs] [--selftest-torrent <magnet>] [--selftest-dlna]"
                 );
                 std::process::exit(0);
             }
@@ -790,8 +828,21 @@ impl Runner {
                     self.shot_stage = 2;
                     return false;
                 }
+                if self.args.buffering_shot {
+                    let app = self.app.as_mut().unwrap();
+                    app.seed_mock_buffering();
+                    if self.args.cast_shot {
+                        app.seed_mock_cast();
+                    }
+                    self.shot_stage = 2;
+                    return false;
+                }
                 match self.args.screen {
-                    Screen::SignIn | Screen::Account | Screen::Addons | Screen::MyList => {
+                    Screen::SignIn
+                    | Screen::Account
+                    | Screen::Addons
+                    | Screen::MyList
+                    | Screen::Downloads => {
                         let app = self.app.as_mut().unwrap();
                         app.screen = self.args.screen;
                         if self.args.screen == Screen::MyList {
@@ -834,7 +885,11 @@ impl Runner {
                         app.submit_search();
                         self.shot_stage = 2;
                     }
-                    Screen::SignIn | Screen::Account | Screen::MyList | Screen::Addons => {
+                    Screen::SignIn
+                    | Screen::Account
+                    | Screen::MyList
+                    | Screen::Addons
+                    | Screen::Downloads => {
                         self.shot_stage = 2;
                     }
                 }
@@ -879,7 +934,7 @@ impl Runner {
                 false
             }
             _ => {
-                let need = if self.args.picker_shot {
+                let need = if self.args.picker_shot || self.args.buffering_shot {
                     0
                 } else {
                     match self.args.screen {
@@ -888,7 +943,7 @@ impl Runner {
                         Screen::Player => 0,
                         Screen::Search => 12,
                         Screen::MyList => 4,
-                        Screen::SignIn | Screen::Account | Screen::Addons => 0,
+                        Screen::SignIn | Screen::Account | Screen::Addons | Screen::Downloads => 0,
                     }
                 };
                 if app.images_ready >= need || elapsed > Duration::from_secs(25) {
@@ -1304,11 +1359,173 @@ impl ApplicationHandler for Runner {
     }
 }
 
+/// Headless torrent verification: resolve a magnet, stream the first
+/// MiB over the local HTTP range server, report timings/peers/speed,
+/// exercise pause/resume. Exit 0 only if bytes actually flowed.
+fn selftest_torrent(magnet: &str, seconds: u64) -> i32 {
+    use std::io::{Read, Write};
+    let started = Instant::now();
+    let req = match torrent::TorrentRequest::from_magnet(magnet) {
+        Ok(r) => r,
+        Err(e) => {
+            println!("SELFTEST FAIL magnet: {e}");
+            return 2;
+        }
+    };
+    println!(
+        "SELFTEST magnet hash={} trackers={}",
+        req.info_hash,
+        req.trackers.len()
+    );
+    let engine = match torrent::TorrentEngine::new() {
+        Ok(e) => e,
+        Err(e) => {
+            println!("SELFTEST FAIL engine: {e}");
+            return 2;
+        }
+    };
+    let outcome = engine.start(&req, None, false);
+    let started_torrent = match outcome {
+        Ok(s) => s,
+        Err(e) => {
+            println!("SELFTEST FAIL start after {:.1}s: {e}", started.elapsed().as_secs_f64());
+            return 2;
+        }
+    };
+    let meta_secs = started.elapsed().as_secs_f64();
+    println!(
+        "SELFTEST metadata in {meta_secs:.1}s file={} len={} url={}",
+        started_torrent.file_name, started_torrent.file_len, started_torrent.local_url
+    );
+    // HTTP Range GET of the first MiB (what libmpv does first).
+    let url = started_torrent.local_url.clone();
+    let (hostport, path) = url
+        .strip_prefix("http://")
+        .and_then(|r| r.split_once('/'))
+        .map(|(h, p)| (h.to_string(), format!("/{p}")))
+        .unwrap();
+    let range_end = started_torrent.file_len.min(1024 * 1024).saturating_sub(1);
+    let http_start = Instant::now();
+    let mut first_byte_secs = None;
+    let mut body_bytes: u64 = 0;
+    let mut header = String::new();
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    match std::net::TcpStream::connect(&hostport) {
+        Ok(mut sock) => {
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+            let req_http = format!(
+                "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nRange: bytes=0-{range_end}\r\nConnection: close\r\n\r\n"
+            );
+            if sock.write_all(req_http.as_bytes()).is_err() {
+                println!("SELFTEST FAIL http write");
+                return 2;
+            }
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut in_body = false;
+            let mut pending: Vec<u8> = Vec::new();
+            loop {
+                if Instant::now() > deadline {
+                    break;
+                }
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if first_byte_secs.is_none() {
+                            first_byte_secs = Some(http_start.elapsed().as_secs_f64());
+                        }
+                        if in_body {
+                            body_bytes += n as u64;
+                        } else {
+                            pending.extend_from_slice(&buf[..n]);
+                            if let Some(pos) =
+                                pending.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header =
+                                    String::from_utf8_lossy(&pending[..pos]).into_owned();
+                                body_bytes += (pending.len() - pos - 4) as u64;
+                                in_body = true;
+                            }
+                        }
+                        if body_bytes > range_end {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        println!("SELFTEST http read ended: {e}");
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            println!("SELFTEST FAIL http connect: {e}");
+            return 2;
+        }
+    }
+    let stats = engine.stats(
+        &started_torrent.handle,
+        started_torrent.file_id,
+        started_torrent.file_len,
+    );
+    println!("SELFTEST http header: {}", header.lines().next().unwrap_or(""));
+    println!(
+        "SELFTEST first_byte={:.2}s body_bytes={} elapsed={:.1}s peers={} seeders={} down={} progress={}/{}",
+        first_byte_secs.unwrap_or(-1.0),
+        body_bytes,
+        started.elapsed().as_secs_f64(),
+        stats.peers_live,
+        stats.peers_seeders,
+        torrent::format_speed_mib(stats.down_mib),
+        stats.file_progress_bytes,
+        stats.file_total_bytes
+    );
+    let pause_ok = engine.pause(&started_torrent.handle).is_ok();
+    let resume_ok = engine.resume(&started_torrent.handle).is_ok();
+    println!("SELFTEST pause={pause_ok} resume={resume_ok}");
+    if body_bytes > 0 && header.contains("206") {
+        println!("SELFTEST PASS");
+        0
+    } else {
+        println!("SELFTEST FAIL no bytes flowed");
+        2
+    }
+}
+
+fn selftest_dlna() -> i32 {
+    let client = net::client();
+    let devices = cast::discover(&client, Duration::from_secs(4));
+    println!("SELFTEST DLNA devices={}", devices.len());
+    for d in &devices {
+        println!("SELFTEST DLNA {} {} {}", d.name, d.ip, d.control_url);
+    }
+    0
+}
+
 fn main() {
     std::panic::set_hook(Box::new(|info| {
         log_line(&format!("PANIC: {info}"));
     }));
     let args = parse_args();
+    if let Some(magnet) = &args.selftest_torrent {
+        if let Some(file) = magnet.strip_prefix("local:") {
+            match torrent::selftest_local(std::path::Path::new(file)) {
+                Ok(lines) => {
+                    for l in lines {
+                        println!("{l}");
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    println!("SELFTEST FAIL local: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        std::process::exit(selftest_torrent(magnet, args.selftest_seconds));
+    }
+    if args.selftest_dlna {
+        std::process::exit(selftest_dlna());
+    }
     log_line(&format!(
         "start version={} present={:?} args={args:?}",
         env!("CARGO_PKG_VERSION"),

@@ -75,6 +75,35 @@ pub enum NetEvent {
         transport_url: String,
         result: Result<serde_json::Value, String>,
     },
+    /// Phase 2: torrent engine started a stream for the player.
+    TorrentReady {
+        gen: u64,
+        result: Result<crate::torrent::TorrentStartOutcome, String>,
+    },
+    /// Phase 2: torrent added for a download item.
+    DownloadTorrentReady {
+        id: String,
+        result: Result<crate::torrent::TorrentStartOutcome, String>,
+    },
+    /// Phase 2: direct HTTP download worker finished/paused/failed.
+    DirectDownloadDone {
+        id: String,
+        outcome: crate::downloads::DirectOutcome,
+    },
+    /// Phase 2: DLNA discovery finished.
+    CastDevices {
+        gen: u64,
+        devices: Vec<crate::cast::CastDevice>,
+    },
+    CastResult {
+        gen: u64,
+        result: Result<String, String>,
+    },
+    /// Phase 2: full meta fetched for a hover preview.
+    PreviewMeta {
+        id: String,
+        result: Result<addon::Meta, String>,
+    },
 }
 
 impl std::fmt::Debug for NetEvent {
@@ -93,6 +122,12 @@ impl std::fmt::Debug for NetEvent {
             NetEvent::LibraryPush { .. } => "LibraryPush",
             NetEvent::AddonOp { .. } => "AddonOp",
             NetEvent::ManifestFetch { .. } => "ManifestFetch",
+            NetEvent::TorrentReady { .. } => "TorrentReady",
+            NetEvent::DownloadTorrentReady { .. } => "DownloadTorrentReady",
+            NetEvent::DirectDownloadDone { .. } => "DirectDownloadDone",
+            NetEvent::CastDevices { .. } => "CastDevices",
+            NetEvent::CastResult { .. } => "CastResult",
+            NetEvent::PreviewMeta { .. } => "PreviewMeta",
         };
         write!(f, "NetEvent::{name}")
     }
@@ -117,13 +152,19 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
-pub fn client() -> reqwest::blocking::Client {
-    // reqwest is built with rustls-no-provider; install ring explicitly
-    // (aws-lc-rs does not cross-compile cleanly to windows-gnu).
+/// Install the ring rustls provider once (reqwest is built with
+/// rustls-no-provider; aws-lc-rs does not cross-compile cleanly to
+/// windows-gnu). The torrent engine's internal reqwest client relies
+/// on this too.
+pub fn install_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
+}
+
+pub fn client() -> reqwest::blocking::Client {
+    install_crypto_provider();
     reqwest::blocking::Client::builder()
         .user_agent(concat!("origin-rust/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
@@ -263,6 +304,10 @@ fn get_text_timeout(
         .map_err(|e| friendly(&e))
 }
 
+pub fn friendly_error(e: &reqwest::Error) -> String {
+    friendly(e)
+}
+
 fn friendly(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         "timed out — check your connection".into()
@@ -335,6 +380,23 @@ pub fn fetch_meta(
             .and_then(|t| addon::MetaResponse::parse(&t).map_err(|e| e.to_string()))
             .map(|r| r.meta);
         let _ = tx.send(NetEvent::Meta { id, result });
+    });
+}
+
+/// Full meta for a hover preview (trailerStreams live there, not in
+/// catalog entries).
+pub fn fetch_preview_meta(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    type_: String,
+    id: String,
+) {
+    std::thread::spawn(move || {
+        let url = addon::meta_url(CINEMETA, &type_, &id);
+        let result = get_text(&client, &url)
+            .and_then(|t| addon::MetaResponse::parse(&t).map_err(|e| e.to_string()))
+            .map(|r| r.meta);
+        let _ = tx.send(NetEvent::PreviewMeta { id, result });
     });
 }
 
