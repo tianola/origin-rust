@@ -12,42 +12,63 @@
 //! `net.rs`. It is deliberately tolerant: real addons (Cinemeta included)
 //! return numbers as strings, `genre` vs `genres`, missing fields, and so on.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+/// Split a URL into (path part, query part incl. leading `?`).
+/// Configured addons embed config/secrets in the path *or* query:
+/// `https://a.example/cfg/manifest.json?token=x` must keep `?token=x`
+/// on every resource URL, after the resource path.
+fn split_query(url: &str) -> (&str, &str) {
+    match url.find('?') {
+        Some(i) => (&url[..i], &url[i..]),
+        None => (url, ""),
+    }
+}
 
 /// Normalise an addon URL the user pasted (with or without `/manifest.json`)
-/// into the base URL used to build resource URLs.
+/// into the base URL used to build resource URLs. A query string is
+/// preserved (query-configured addons break without it).
 pub fn base_url(url: &str) -> String {
-    let u = url.trim().trim_end_matches('/');
-    let u = u.strip_suffix("/manifest.json").unwrap_or(u);
-    u.trim_end_matches('/').to_string()
+    let (path, query) = split_query(url.trim());
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix("/manifest.json").unwrap_or(path);
+    format!("{}{}", path.trim_end_matches('/'), query)
+}
+
+/// Join a resource path onto an addon base, keeping any query string
+/// after the resource path: `…/x?a=b` + `/stream/…` -> `…/x/stream/…?a=b`.
+fn join(base: &str, resource_path: &str) -> String {
+    let base = base_url(base);
+    let (path, query) = split_query(&base);
+    format!("{path}{resource_path}{query}")
 }
 
 pub fn manifest_url(base: &str) -> String {
-    format!("{}/manifest.json", base_url(base))
+    join(base, "/manifest.json")
+}
+
+pub fn subtitles_url(base: &str, type_: &str, id: &str) -> String {
+    join(base, &format!("/subtitles/{type_}/{id}.json"))
 }
 
 pub fn catalog_url(base: &str, type_: &str, id: &str, extra: Option<&str>) -> String {
     match extra {
-        Some(extra) if !extra.is_empty() => format!(
-            "{}/catalog/{}/{}/{}.json",
-            base_url(base),
-            type_,
-            id,
-            extra
-        ),
-        _ => format!("{}/catalog/{}/{}.json", base_url(base), type_, id),
+        Some(extra) if !extra.is_empty() => {
+            join(base, &format!("/catalog/{type_}/{id}/{extra}.json"))
+        }
+        _ => join(base, &format!("/catalog/{type_}/{id}.json")),
     }
 }
 
 pub fn meta_url(base: &str, type_: &str, id: &str) -> String {
-    format!("{}/meta/{}/{}.json", base_url(base), type_, id)
+    join(base, &format!("/meta/{type_}/{id}.json"))
 }
 
 pub fn stream_url(base: &str, type_: &str, id: &str) -> String {
-    format!("{}/stream/{}/{}.json", base_url(base), type_, id)
+    join(base, &format!("/stream/{type_}/{id}.json"))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
     pub id: String,
     pub name: String,
@@ -65,6 +86,20 @@ pub struct Manifest {
     pub catalogs: Vec<CatalogDef>,
     #[serde(default, rename = "idPrefixes")]
     pub id_prefixes: Vec<String>,
+    #[serde(default, rename = "behaviorHints")]
+    pub behavior_hints: ManifestHints,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ManifestHints {
+    #[serde(default)]
+    pub configurable: bool,
+    #[serde(default, rename = "configurationRequired")]
+    pub configuration_required: bool,
+    #[serde(default)]
+    pub p2p: bool,
+    #[serde(default)]
+    pub adult: bool,
 }
 
 impl Manifest {
@@ -75,11 +110,56 @@ impl Manifest {
     pub fn serves(&self, resource: &str) -> bool {
         self.resources.iter().any(|r| r.name() == resource)
     }
+
+    /// Full matching rule: resource declared, type matches, and the id
+    /// starts with one of the declared idPrefixes (per-resource
+    /// prefixes win over manifest-level ones). Only addons passing
+    /// this are queried — no doomed requests, no error noise.
+    pub fn serves_for(&self, resource: &str, type_: &str, id: &str) -> bool {
+        self.resources.iter().any(|r| {
+            if r.name() != resource {
+                return false;
+            }
+            let (types, prefixes) = match r {
+                ResourceDef::Simple(_) => (&self.types, &self.id_prefixes),
+                ResourceDef::Detailed { types, id_prefixes, .. } => {
+                    let types = if types.is_empty() { &self.types } else { types };
+                    let prefixes = if id_prefixes.is_empty() {
+                        &self.id_prefixes
+                    } else {
+                        id_prefixes
+                    };
+                    (types, prefixes)
+                }
+            };
+            (types.is_empty() || types.iter().any(|t| t == type_))
+                && (prefixes.is_empty() || prefixes.iter().any(|p| id.starts_with(p.as_str())))
+        })
+    }
+
+    /// Install-time validation: a manifest we cannot identify or query
+    /// is rejected with a human reason, never half-installed.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("manifest has no id".into());
+        }
+        if self.name.trim().is_empty() {
+            return Err("manifest has no name".into());
+        }
+        if self.resources.is_empty() && self.catalogs.is_empty() {
+            return Err("manifest declares no resources or catalogs".into());
+        }
+        Ok(())
+    }
+
+    pub fn resource_names(&self) -> Vec<&str> {
+        self.resources.iter().map(|r| r.name()).collect()
+    }
 }
 
 /// A manifest resource is either `"stream"` or
 /// `{"name": "stream", "types": [...], "idPrefixes": [...]}`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum ResourceDef {
     Simple(String),
@@ -101,7 +181,7 @@ impl ResourceDef {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CatalogDef {
     pub id: String,
     #[serde(rename = "type")]
@@ -112,7 +192,7 @@ pub struct CatalogDef {
     pub extra: Vec<CatalogExtra>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CatalogExtra {
     pub name: String,
     #[serde(default)]
@@ -314,6 +394,48 @@ pub struct Stream {
     pub description: Option<String>,
     #[serde(default, rename = "behaviorHints")]
     pub behavior_hints: BehaviorHints,
+    /// Subtitles embedded in the stream itself (listed before
+    /// subtitle-addon results).
+    #[serde(default)]
+    pub subtitles: Vec<Subtitle>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Subtitle {
+    #[serde(default)]
+    pub id: String,
+    pub url: String,
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl Subtitle {
+    pub fn display_label(&self) -> String {
+        self.label
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| {
+                if self.lang.is_empty() {
+                    "Subtitle".into()
+                } else {
+                    self.lang.clone()
+                }
+            })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SubtitlesResponse {
+    #[serde(default)]
+    pub subtitles: Vec<Subtitle>,
+}
+
+impl SubtitlesResponse {
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
 }
 
 impl Stream {
@@ -469,6 +591,50 @@ mod tests {
             stream_url("https://a.example/manifest.json", "series", "tt1:1:2"),
             "https://a.example/stream/series/tt1:1:2.json"
         );
+    }
+
+    #[test]
+    fn query_configured_addon_urls_keep_the_query() {
+        // The Phase-1 base_url bug: ?token=… used to end up mid-path.
+        let pasted = "https://a.example/cfg/manifest.json?token=sekret";
+        assert_eq!(base_url(pasted), "https://a.example/cfg?token=sekret");
+        assert_eq!(
+            stream_url(pasted, "movie", "tt1"),
+            "https://a.example/cfg/stream/movie/tt1.json?token=sekret"
+        );
+        assert_eq!(
+            manifest_url("https://a.example/cfg?token=sekret"),
+            "https://a.example/cfg/manifest.json?token=sekret"
+        );
+        assert_eq!(
+            subtitles_url("https://a.example", "series", "tt1:1:2"),
+            "https://a.example/subtitles/series/tt1:1:2.json"
+        );
+    }
+
+    #[test]
+    fn serves_for_checks_type_and_prefix() {
+        let m = Manifest::parse(MANIFEST).unwrap();
+        assert!(m.serves_for("meta", "movie", "tt1160419"));
+        assert!(!m.serves_for("meta", "movie", "kitsu:123"));
+        assert!(!m.serves_for("stream", "movie", "tt1160419"));
+        let bad = Manifest::parse(r#"{"id":"","name":"x","resources":[]}"#).unwrap();
+        assert!(bad.validate().is_err());
+        assert!(m.validate().is_ok());
+    }
+
+    #[test]
+    fn subtitles_parse_embedded_and_response() {
+        let resp = SubtitlesResponse::parse(
+            r#"{"subtitles":[{"id":"1","url":"https://a.example/en.srt","lang":"eng","label":"English"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(resp.subtitles[0].display_label(), "English");
+        let s = StreamResponse::parse(
+            r#"{"streams":[{"url":"https://a.example/v.mkv","subtitles":[{"id":"2","url":"https://a.example/el.srt","lang":"ell"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.streams[0].subtitles[0].lang, "ell");
     }
 
     #[test]

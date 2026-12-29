@@ -7,8 +7,8 @@ first, developed and verified on Linux.
 > **Unofficial.** This project is not affiliated with Stremio, and it is
 > not an official Origin build. It ships empty: no account, no keys, no
 > bundled addons beyond the public Cinemeta catalog used by the proof.
-> Bring your own Stremio account and addons (account support is on the
-> roadmap below; the proof runs signed-out against public catalogs).
+> Bring your own Stremio account and addons; signed out it runs against
+> public catalogs with a local library.
 
 Licence: **GPL-3.0-only** (see `LICENSE`), the same licence as the
 reference apps. Bundled fonts are under the SIL Open Font License 1.1
@@ -20,7 +20,7 @@ Reference composition this proof matches (betterstremio Origin, GPL-3.0,
 credited): `screenshots/reference-home.jpg`. Detail and player proofs:
 `screenshots/detail.png`, `screenshots/player.png`.
 
-## Status — 0.2.0, honestly
+## Status — 0.3.0, honestly
 
 What works today (verified, see "Verification" below):
 
@@ -35,12 +35,41 @@ What works today (verified, see "Verification" below):
   live Cinemeta movie + series search with glass field and results
   grid. Detail fetches the full meta: series show an **episode list**
   (season/episode, title, air date, wheel/arrow scroll).
-- **Stream picker**: Play opens a liquid-glass picker fed by the
-  official public WatchHub addon (provider Rent/Buy listings, opened
-  in your browser), plus direct streams from your own addon when
-  `ORIGIN_STREAM_ADDON=https://your-addon.example` is set, plus a
-  clearly labelled public test-stream sample. Torrent streams are
-  listed but need the torrent engine (roadmap).
+- **Stremio account** (Phase 1): liquid-glass sign-in (email +
+  masked password, Ctrl+V paste, wrong-password/offline error states),
+  avatar → account screen, sign-out. The password is never stored;
+  the session authKey and the addon collection (transportUrls can
+  embed config secrets) are DPAPI-encrypted for the current Windows
+  user — no plaintext fallback on Windows. Linux dev builds use a
+  documented 0600-file fallback. Sign-in is to the **main profile**:
+  Stremio's server profiles have no documented API yet, so profiles
+  with PIN are an honest blocker, not faked (see PROGRESS.md).
+- **Library sync**: Continue Watching is real (stremio-core predicate
+  over the `libraryItem` datastore), My List screen, add/remove from
+  the detail + circle (or `L`), watched toggle, playback progress +
+  resume. Writes use `datastorePut` with read-back verification;
+  signed out everything is local-first and syncs up on sign-in. A
+  different account's library never merges into yours.
+- **Addon management**: list (name/version/resources/host, official
+  and protected flags), install by manifest URL with validation,
+  remove. Signed in, installs/removals sync the whole account
+  collection safely (fresh Get → edit → Set → read-back; never a Set
+  after a failed Get, unknown descriptor fields preserved). Signed
+  out, installs persist on this device. Query-configured addon URLs
+  keep their query string on every resource request.
+- **Stream picker**: Play opens a liquid-glass picker fed by WatchHub
+  plus **every installed stream addon** in parallel (per-addon 8 s
+  timeout, capability-filtered by type/idPrefix, grouped and labelled
+  by addon), ranked by a transparent heuristic (direct play first,
+  then quality/HDR/seeders/size parsed from addon text) with a
+  ★ Best pick banner (`B` plays it). Torrent streams are labelled
+  TORRENT · PHASE 2 and explain themselves instead of dead-clicking.
+  Episode results land correctly (generation + request-id guard).
+  Subtitle addons are queried too: press `C` while playing to pick a
+  subtitle (embedded stream subtitles listed first). Next-episode
+  button/`N` when the series meta has a next episode. Skip-intro has
+  no data source yet — blocker, not faked.
+  `ORIGIN_STREAM_ADDON` still works as a labelled local dev seed.
 - **Player tracks**: `A` cycles audio, `S` cycles subtitles
   (including off), with a glass toast naming the track.
 - **Offline honesty**: no connection shows a "No connection" billboard
@@ -80,20 +109,18 @@ What works today (verified, see "Verification" below):
 
 What does **not** work yet (roadmap, in order):
 
-1. Stremio account sign-in, profiles, library / Continue Watching sync
-   (the *Continue Watching* row currently shows popular series as
-   stand-in content — there is no account yet).
-2. Addon management UI (install/configure/remove your addons;
-   today one stream addon via `ORIGIN_STREAM_ADDON`), subtitles
-   addon, skip intro, next-episode autoplay.
-3. Discover/Catalogue browsing, My List, Anime tab content
-   (tabs render and Shows/Movies scroll to their rows; the rest are
-   placeholders).
-4. Torrent engine (libtorrent-based, separate DLL like the C apps),
-   downloads, Trakt/TMDB with the user's own keys, casting.
-5. Settings, i18n (text shaping already handles Greek and Arabic RTL
+1. Torrent engine (Phase 2) — torrent streams are listed and ranked
+   but cannot play yet. Downloads and casting come with it.
+2. Profiles with PIN: Stremio server-profile API is undocumented
+   (main profile only for now); device-local profiles are planned
+   only once they cannot mislead sync. QR/link sign-in, register,
+   Facebook sign-in, ratings, skip-intro (no segment data source).
+3. Discover/Catalogue browsing, Anime tab content, Live TV,
+   Watch Together, For You/Trakt (tabs render; Shows/Movies scroll
+   to their rows, My List is real, the rest say so honestly).
+4. Settings, i18n (text shaping already handles Greek and Arabic RTL
    via cosmic-text + bundled fonts), gamepad/remote, PiP.
-6. Packaging: installer, icon/version metadata, code signing,
+5. Packaging: installer, icon/version metadata, code signing,
    HDR output (tone-mapped SDR via mpv is the realistic first step).
 
 ## Architecture
@@ -108,6 +135,13 @@ space. This port mirrors that instead of embedding a web view:
 | `src/ui.rs` | glow OpenGL renderer: one shader, SDF rounded rects (fill/border/shadow), liquid-glass backdrop blur (blit downsample + separable gaussian at quarter res), cover-fit textures, gradients, glyph atlas, spring integrator |
 | `src/text.rs` | cosmic-text shaping (harfrust) + swash rasterisation; bundled Inter + Noto Sans Arabic, no system fonts |
 | `src/addon.rs` | Stremio addon protocol types + URL builders + tests |
+| `src/account.rs` | api.strem.io client (login/getUser/logout, envelope, redacted errors) |
+| `src/library.rs` | libraryItem model, Continue Watching/My List, datastore sync |
+| `src/addons.rs` | installed addons, safe whole-collection account sync |
+| `src/session.rs` | DPAPI-protected session/addon storage (Windows), dev fallback |
+| `src/storage.rs` | data dir, atomic JSON, ISO timestamps |
+| `src/ranking.rs` | transparent best-stream heuristic (quality/seeders/size) |
+| `src/input.rs` / `src/clipboard.rs` | text fields (masked, paste) + clipboard read |
 | `src/net.rs` | reqwest (blocking, rustls) fetching; image download/decode/downscale + disk cache |
 | `src/player.rs` | hand-written libmpv FFI via `libloading`; render API into the default framebuffer under the UI |
 
@@ -155,6 +189,8 @@ xvfb-run -s "-screen 0 1920x1080x24" \
   ./target/release/origin-rust --screenshot screenshots/home.png
 ./target/release/origin-rust --screenshot screenshots/detail.png --screen detail
 ./target/release/origin-rust --screenshot screenshots/player.png --screen player
+# Phase-1 screens with labelled mock data (never touches real account data)
+ORIGIN_FIXTURE=1 ./target/release/origin-rust --screenshot screenshots/signin.png --screen signin
 ```
 
 ### Windows x64 cross-build (from Linux)
@@ -178,10 +214,20 @@ yet. `ORIGIN_PRESENT=pbo|gdi|swap` also work; the chosen mode is
 logged to `origin-rust.log`. The exe is unsigned, so SmartScreen will warn on
 first run (More info -> Run anyway; verify the SHA-256). Nothing is
 installed — it is a portable folder. Release zip:
-`origin-rust_0.2.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
+`origin-rust_0.3.0_windows_portable.zip` (exe, libmpv-2.dll, ANGLE
 DLLs, fonts, licences, README) with a `.sha256` sidecar.
 
 ## Verification
+
+29/12/2026 (0.3.0, Phase 1 account+addons): `cargo test --release`
+29/29 (login/envelope parse, datastore meta/merge/read-back,
+manifest validation, never-Set-after-failed-Get, ranking, text
+fields, DPAPI-dev session round-trip). Fixture screenshots
+(`ORIGIN_FIXTURE=1`, labelled MOCK DATA) inspected:
+`screenshots/verify-{signin,account,mylist,addons,picker,home}-0.3.0.png`.
+Windows PE32+ x64 cross-build with CRYPT32/USER32 imports (DPAPI +
+clipboard FFI linked). Live wrong-password probe and PC deploy/bench
+evidence: see PROGRESS.md Phase 1 entry.
 
 29/12/2026 (0.2.0): search/detail-episodes/home screenshots at
 1920x1080, 1280x720 and 962x541 inspected (`screenshots/verify-*.png`,

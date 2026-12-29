@@ -250,6 +250,26 @@ impl Player {
         self.command(&["loadfile", url, "replace"])
     }
 
+    /// Load and resume at `start_secs` (mpv loadfile start option).
+    pub fn load_at(&self, url: &str, start_secs: f64) -> Result<(), String> {
+        if start_secs > 5.0 {
+            self.command(&[
+                "loadfile",
+                url,
+                "replace",
+                "-1",
+                &format!("start={start_secs:.1}"),
+            ])
+        } else {
+            self.load(url)
+        }
+    }
+
+    /// Add an external subtitle file/URL and select it.
+    pub fn add_subtitle(&self, url: &str, title: &str, lang: &str) -> Result<(), String> {
+        self.command(&["sub-add", url, "select", title, lang])
+    }
+
     pub fn stop(&self) {
         let _ = self.command(&["stop"]);
     }

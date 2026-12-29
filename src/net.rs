@@ -12,13 +12,15 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
+use crate::account::{self, ReqwestTransport, User};
 use crate::addon;
+use crate::addons;
+use crate::library::{self, Library, LibraryItem};
 
 pub const CINEMETA: &str = "https://v3-cinemeta.strem.io";
 /// Official public stream-listing addon (provider Rent/Buy links).
 pub const WATCHHUB: &str = "https://watchhub.strem.io";
 
-#[derive(Debug)]
 pub enum NetEvent {
     Catalog {
         key: String,
@@ -37,10 +39,75 @@ pub enum NetEvent {
         result: Result<addon::Meta, String>,
     },
     Streams {
+        gen: u64,
         id: String,
         source: String,
         result: Result<Vec<addon::Stream>, String>,
     },
+    Subtitles {
+        gen: u64,
+        source: String,
+        result: Result<Vec<addon::Subtitle>, String>,
+    },
+    /// Sign-in finished (login + first sync). Bundle holds the authKey:
+    /// never Debug-print it (manual impl below).
+    SignIn {
+        gen: u64,
+        result: Result<SyncBundle, String>,
+    },
+    /// Session restore validation. Err((is_auth_failure, message)).
+    Restore {
+        gen: u64,
+        result: Result<SyncBundle, (bool, String)>,
+    },
+    LibraryPush {
+        gen: u64,
+        result: Result<(), String>,
+    },
+    /// Account addon install/remove finished; Ok = fresh collection.
+    AddonOp {
+        gen: u64,
+        result: Result<Vec<serde_json::Value>, String>,
+    },
+    /// Manifest fetched for a local install validation.
+    ManifestFetch {
+        gen: u64,
+        transport_url: String,
+        result: Result<serde_json::Value, String>,
+    },
+}
+
+impl std::fmt::Debug for NetEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Variant name only: payloads can carry authKeys, transportUrls
+        // and personal library data — none of it belongs in a log.
+        let name = match self {
+            NetEvent::Catalog { .. } => "Catalog",
+            NetEvent::Image { .. } => "Image",
+            NetEvent::Search { .. } => "Search",
+            NetEvent::Meta { .. } => "Meta",
+            NetEvent::Streams { .. } => "Streams",
+            NetEvent::Subtitles { .. } => "Subtitles",
+            NetEvent::SignIn { .. } => "SignIn",
+            NetEvent::Restore { .. } => "Restore",
+            NetEvent::LibraryPush { .. } => "LibraryPush",
+            NetEvent::AddonOp { .. } => "AddonOp",
+            NetEvent::ManifestFetch { .. } => "ManifestFetch",
+        };
+        write!(f, "NetEvent::{name}")
+    }
+}
+
+/// Result of login/restore + first sync, handed to the UI thread.
+pub struct SyncBundle {
+    pub auth_key: String,
+    pub user: User,
+    /// None when the addon pull failed (keep local list, retry later).
+    pub descriptors: Option<Vec<serde_json::Value>>,
+    /// Merged library items (raw JSON, unknown fields preserved).
+    pub library_items: Vec<serde_json::Value>,
+    /// Honest note when part of the sync failed but sign-in worked.
+    pub sync_note: Option<String>,
 }
 
 #[derive(Debug)]
@@ -177,8 +244,17 @@ fn fetch_image_blocking(
 pub type NetReceiver = Receiver<NetEvent>;
 
 fn get_text(client: &reqwest::blocking::Client, url: &str) -> Result<String, String> {
+    get_text_timeout(client, url, Duration::from_secs(20))
+}
+
+fn get_text_timeout(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     client
         .get(url)
+        .timeout(timeout)
         .send()
         .map_err(|e| friendly(&e))?
         .error_for_status()
@@ -195,7 +271,9 @@ fn friendly(e: &reqwest::Error) -> String {
     } else if let Some(status) = e.status() {
         format!("server answered {status}")
     } else {
-        e.to_string()
+        // Not e.to_string(): reqwest errors can embed the request URL,
+        // and addon URLs may carry config secrets.
+        "request failed".into()
     }
 }
 
@@ -261,9 +339,11 @@ pub fn fetch_meta(
 }
 
 /// Stream list from one addon base for a movie/episode id.
+/// Per-addon timeout: one slow addon must not hold the picker hostage.
 pub fn fetch_streams(
     client: reqwest::blocking::Client,
     tx: Sender<NetEvent>,
+    gen: u64,
     base: String,
     source: String,
     type_: String,
@@ -271,9 +351,202 @@ pub fn fetch_streams(
 ) {
     std::thread::spawn(move || {
         let url = addon::stream_url(&base, &type_, &id);
-        let result = get_text(&client, &url)
-            .and_then(|t| addon::StreamResponse::parse(&t).map_err(|e| e.to_string()))
+        let result = get_text_timeout(&client, &url, Duration::from_secs(8))
+            .and_then(|t| addon::StreamResponse::parse(&t).map_err(|_| "bad stream answer".to_string()))
             .map(|r| r.streams);
-        let _ = tx.send(NetEvent::Streams { id, source, result });
+        let _ = tx.send(NetEvent::Streams { gen, id, source, result });
+    });
+}
+
+/// Subtitle list from one subtitle addon for a movie/episode id.
+pub fn fetch_subtitles(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    base: String,
+    source: String,
+    type_: String,
+    id: String,
+) {
+    std::thread::spawn(move || {
+        let url = addon::subtitles_url(&base, &type_, &id);
+        let result = get_text_timeout(&client, &url, Duration::from_secs(8))
+            .and_then(|t| {
+                addon::SubtitlesResponse::parse(&t).map_err(|_| "bad subtitles answer".to_string())
+            })
+            .map(|r| r.subtitles);
+        let _ = tx.send(NetEvent::Subtitles { gen, source, result });
+    });
+}
+
+/// Fetch a manifest for install validation (raw JSON preserved).
+pub fn fetch_manifest(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    transport_url: String,
+) {
+    std::thread::spawn(move || {
+        let result = get_text_timeout(&client, &transport_url, Duration::from_secs(10))
+            .and_then(|t| {
+                serde_json::from_str::<serde_json::Value>(&t)
+                    .map_err(|_| "that URL did not return a JSON manifest".to_string())
+            });
+        let _ = tx.send(NetEvent::ManifestFetch { gen, transport_url, result });
+    });
+}
+
+// ---- account workers (serialised by generation in the UI) ----
+
+/// After auth succeeds: pull addons, pull library (meta diff), merge
+/// last-writer-wins, push local-newer with read-back verification.
+/// Partial failures keep sign-in and report an honest note; local
+/// state is never wiped by a failed pull.
+fn sync_after_auth(
+    transport: &ReqwestTransport,
+    auth_key: String,
+    user: User,
+    local_items: Vec<serde_json::Value>,
+    local_owner: Option<String>,
+) -> SyncBundle {
+    // A different account's local library must never merge into this
+    // one. Signed-out local items (owner None) merge and sync up.
+    let local_items = match &local_owner {
+        Some(owner) if *owner != user.id => Vec::new(),
+        _ => local_items,
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let descriptors = match addons::addon_collection_get(transport, &auth_key) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            notes.push(format!("addons could not sync ({})", e.user_message()));
+            None
+        }
+    };
+    let mut lib = Library {
+        owner: Some(user.id.clone()),
+        items: local_items.into_iter().map(|raw| LibraryItem { raw }).collect(),
+    };
+    match library::datastore_meta(transport, &auth_key) {
+        Ok(remote_meta) => {
+            let want: Vec<String> = remote_meta
+                .iter()
+                .filter(|(id, remote_ms)| {
+                    lib.get(id).map(|i| i.mtime_ms() < *remote_ms).unwrap_or(true)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            // Chunked get (large libraries stay polite).
+            for chunk in want.chunks(200) {
+                match library::datastore_get(transport, &auth_key, chunk) {
+                    Ok(items) => {
+                        lib.merge_remote(items);
+                    }
+                    Err(e) => notes.push(format!("library pull incomplete ({})", e.user_message())),
+                }
+            }
+            let push = lib.items_to_push(&remote_meta);
+            if !push.is_empty() {
+                if let Err(e) = library::datastore_put_verified(transport, &auth_key, &push) {
+                    notes.push(format!("library push not verified ({})", e.user_message()));
+                }
+            }
+        }
+        Err(e) => notes.push(format!("library could not sync ({})", e.user_message())),
+    }
+    SyncBundle {
+        auth_key,
+        user,
+        descriptors,
+        library_items: lib.items.into_iter().map(|i| i.raw).collect(),
+        sync_note: if notes.is_empty() { None } else { Some(notes.join("; ")) },
+    }
+}
+
+pub fn sign_in(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    email: String,
+    password: String,
+    local_items: Vec<serde_json::Value>,
+    local_owner: Option<String>,
+) {
+    std::thread::spawn(move || {
+        let transport = ReqwestTransport { client };
+        let result = account::login(&transport, &email, &password)
+            .map(|(auth_key, user)| sync_after_auth(&transport, auth_key, user, local_items, local_owner))
+            .map_err(|e| e.user_message());
+        let _ = tx.send(NetEvent::SignIn { gen, result });
+    });
+}
+
+pub fn restore_session(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    auth_key: String,
+    local_items: Vec<serde_json::Value>,
+    local_owner: Option<String>,
+) {
+    std::thread::spawn(move || {
+        let transport = ReqwestTransport { client };
+        let result = account::get_user(&transport, &auth_key)
+            .map(|user| sync_after_auth(&transport, auth_key, user, local_items, local_owner))
+            .map_err(|e| (e.is_auth_failure(), e.user_message()));
+        let _ = tx.send(NetEvent::Restore { gen, result });
+    });
+}
+
+pub fn push_library(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    auth_key: String,
+    changes: Vec<serde_json::Value>,
+) {
+    std::thread::spawn(move || {
+        let transport = ReqwestTransport { client };
+        let result = library::datastore_put_verified(&transport, &auth_key, &changes)
+            .map_err(|e| e.user_message());
+        let _ = tx.send(NetEvent::LibraryPush { gen, result });
+    });
+}
+
+pub fn addon_account_install(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    auth_key: String,
+    descriptor: serde_json::Value,
+) {
+    std::thread::spawn(move || {
+        let transport = ReqwestTransport { client };
+        let result = addons::account_install(&transport, &auth_key, descriptor)
+            .map_err(|e| e.user_message());
+        let _ = tx.send(NetEvent::AddonOp { gen, result });
+    });
+}
+
+pub fn addon_account_remove(
+    client: reqwest::blocking::Client,
+    tx: Sender<NetEvent>,
+    gen: u64,
+    auth_key: String,
+    transport_url: String,
+) {
+    std::thread::spawn(move || {
+        let transport = ReqwestTransport { client };
+        let result = addons::account_remove(&transport, &auth_key, &transport_url)
+            .map_err(|e| e.user_message());
+        let _ = tx.send(NetEvent::AddonOp { gen, result });
+    });
+}
+
+/// Best-effort server logout; local sign-out happens regardless.
+pub fn logout(client: reqwest::blocking::Client, auth_key: String) {
+    std::thread::spawn(move || {
+        let transport = ReqwestTransport { client };
+        let _ = account::logout(&transport, &auth_key);
     });
 }

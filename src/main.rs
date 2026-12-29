@@ -8,10 +8,18 @@
 //!   origin-rust --screenshot out.png         render Home, save PNG, exit
 //!   origin-rust --screenshot out.png --screen detail|player
 
+mod account;
 mod addon;
+mod addons;
 mod app;
+mod clipboard;
+mod input;
+mod library;
 mod net;
 mod player;
+mod ranking;
+mod session;
+mod storage;
 mod text;
 mod ui;
 
@@ -32,6 +40,7 @@ use raw_window_handle::HasWindowHandle;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::ModifiersState;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WinitKey, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
@@ -399,8 +408,23 @@ struct Args {
     screenshot: Option<String>,
     bench_secs: Option<u64>,
     screen: Screen,
+    start_screen: Option<Screen>,
+    picker_shot: bool,
     width: u32,
     height: u32,
+}
+
+fn parse_screen(name: &str) -> Screen {
+    match name {
+        "detail" => Screen::Detail,
+        "player" => Screen::Player,
+        "search" => Screen::Search,
+        "signin" => Screen::SignIn,
+        "account" => Screen::Account,
+        "mylist" => Screen::MyList,
+        "addons" => Screen::Addons,
+        _ => Screen::Home,
+    }
 }
 
 fn parse_args() -> Args {
@@ -409,6 +433,8 @@ fn parse_args() -> Args {
         screenshot: None,
         bench_secs: None,
         screen: Screen::Home,
+        start_screen: None,
+        picker_shot: false,
         width: 1600,
         height: 900,
     };
@@ -426,11 +452,17 @@ fn parse_args() -> Args {
                 args.height = 1080;
             }
             "--screen" => match it.next().as_deref() {
-                Some("detail") => args.screen = Screen::Detail,
-                Some("player") => args.screen = Screen::Player,
-                Some("search") => args.screen = Screen::Search,
-                _ => args.screen = Screen::Home,
+                Some("picker") => {
+                    args.picker_shot = true;
+                    args.screen = Screen::Home;
+                }
+                other => {
+                    args.screen = other.map(parse_screen).unwrap_or(Screen::Home);
+                }
             },
+            "--start" => {
+                args.start_screen = it.next().as_deref().map(parse_screen);
+            }
             "--size" => {
                 if let Some(v) = it.next() {
                     if let Some((w, h)) = v.split_once('x') {
@@ -442,7 +474,7 @@ fn parse_args() -> Args {
             "--console" => args.console = true,
             "--help" | "-h" => {
                 println!(
-                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player] [--size WxH]"
+                    "origin-rust [--screenshot <path.png>] [--screen home|detail|player|search|signin|account|mylist|addons|picker] [--start signin|home] [--size WxH] [--bench secs]"
                 );
                 std::process::exit(0);
             }
@@ -478,6 +510,7 @@ struct Runner {
     shot_frames: u32,
     mouse_px: (f64, f64),
     fullscreen: bool,
+    modifiers: ModifiersState,
     frames_drawn: u64,
     present_buf: Vec<u8>,
     present_scratch: Vec<u8>,
@@ -719,7 +752,12 @@ impl Runner {
 
         let (tx, rx) = mpsc::channel::<net::NetEvent>();
         let display_ptr = &*display as *const glutin::display::Display as *mut c_void;
-        let app = App::new(tx, mpv_get_proc, display_ptr);
+        let mut app = App::new(tx, mpv_get_proc, display_ptr);
+        if let Some(start) = self.args.start_screen {
+            app.screen = start;
+        } else if let Ok(start) = std::env::var("ORIGIN_START_SCREEN") {
+            app.screen = parse_screen(&start);
+        }
 
         window.set_visible(true);
         window.focus_window();
@@ -745,6 +783,25 @@ impl Runner {
         }
         match self.shot_stage {
             0 => {
+                // Phase-1 screens (fixture state) do not wait on the
+                // network; the picker shot uses labelled mock choices.
+                if self.args.picker_shot {
+                    self.app.as_mut().unwrap().seed_mock_picker();
+                    self.shot_stage = 2;
+                    return false;
+                }
+                match self.args.screen {
+                    Screen::SignIn | Screen::Account | Screen::Addons | Screen::MyList => {
+                        let app = self.app.as_mut().unwrap();
+                        app.screen = self.args.screen;
+                        if self.args.screen == Screen::MyList {
+                            app.select_tab_for_screenshot();
+                        }
+                        self.shot_stage = 2;
+                        return false;
+                    }
+                    _ => {}
+                }
                 if !app.catalogs_loaded() {
                     return false;
                 }
@@ -775,6 +832,9 @@ impl Runner {
                             app.on_key(Key::Char(c));
                         }
                         app.submit_search();
+                        self.shot_stage = 2;
+                    }
+                    Screen::SignIn | Screen::Account | Screen::MyList | Screen::Addons => {
                         self.shot_stage = 2;
                     }
                 }
@@ -819,11 +879,17 @@ impl Runner {
                 false
             }
             _ => {
-                let need = match self.args.screen {
-                    Screen::Home => 6,
-                    Screen::Detail => 3,
-                    Screen::Player => 0,
-                    Screen::Search => 12,
+                let need = if self.args.picker_shot {
+                    0
+                } else {
+                    match self.args.screen {
+                        Screen::Home => 6,
+                        Screen::Detail => 3,
+                        Screen::Player => 0,
+                        Screen::Search => 12,
+                        Screen::MyList => 4,
+                        Screen::SignIn | Screen::Account | Screen::Addons => 0,
+                    }
                 };
                 if app.images_ready >= need || elapsed > Duration::from_secs(25) {
                     self.shot_frames += 1;
@@ -939,6 +1005,9 @@ impl ApplicationHandler for Runner {
                     app.on_wheel(dy);
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -968,6 +1037,26 @@ impl ApplicationHandler for Runner {
                         app.on_key(Key::Backspace);
                     }
                 }
+                WinitKey::Named(NamedKey::Tab) => {
+                    if let Some(app) = &mut self.app {
+                        app.on_key(Key::Tab);
+                    }
+                }
+                WinitKey::Named(NamedKey::Delete) => {
+                    if let Some(app) = &mut self.app {
+                        app.on_key(Key::Delete);
+                    }
+                }
+                WinitKey::Named(NamedKey::Home) => {
+                    if let Some(app) = &mut self.app {
+                        app.on_key(Key::Home);
+                    }
+                }
+                WinitKey::Named(NamedKey::End) => {
+                    if let Some(app) = &mut self.app {
+                        app.on_key(Key::End);
+                    }
+                }
                 _ => {
                     let key = match &logical_key {
                         WinitKey::Named(NamedKey::ArrowLeft) => Some(Key::Left),
@@ -976,10 +1065,25 @@ impl ApplicationHandler for Runner {
                         WinitKey::Named(NamedKey::ArrowDown) => Some(Key::Down),
                         WinitKey::Named(NamedKey::Enter) => Some(Key::Enter),
                         WinitKey::Named(NamedKey::Space) => Some(Key::Space),
+                        WinitKey::Character(s)
+                            if self.modifiers.control_key()
+                                && (s.as_str() == "v" || s.as_str() == "V") =>
+                        {
+                            // Ctrl+V paste (clipboard read; failure
+                            // simply leaves the field unchanged)
+                            clipboard::read_text().map(Key::Paste)
+                        }
+                        WinitKey::Character(_)
+                            if self.modifiers.control_key()
+                                || self.modifiers.alt_key()
+                                || self.modifiers.super_key() =>
+                        {
+                            None
+                        }
                         WinitKey::Character(s) if s.as_str() == " " => {
-                            // space types in search, pauses in player
-                            match self.app.as_ref().map(|a| a.screen) {
-                                Some(Screen::Search) => Some(Key::Char(' ')),
+                            // space types in a text field, pauses in player
+                            match self.app.as_ref().map(|a| a.text_input_active()) {
+                                Some(true) => Some(Key::Char(' ')),
                                 _ => Some(Key::Space),
                             }
                         }
@@ -1232,6 +1336,7 @@ fn main() {
         shot_frames: 0,
         mouse_px: (-1000.0, -1000.0),
         fullscreen: false,
+        modifiers: ModifiersState::empty(),
         frames_drawn: 0,
         present_buf: Vec::new(),
         present_scratch: Vec::new(),
